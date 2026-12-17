@@ -93,14 +93,15 @@ class MegatronTestFileSink:
             raise RuntimeError("record schema is already configured")
         self._schema = schema
 
-    def reserve_record(self, reservation_items: Any) -> int:
+    def reserve_and_submit_records(
+        self, reservation_items: Any, descriptors: Any, *, submit_oversized: bool,
+    ) -> int:
         items = tuple(reservation_items)
         if len(items) != 1:
             raise RuntimeError("file oracle accepts one eager producer at a time")
+        if submit_oversized:
+            self._descriptors.extend(tuple(descriptors))
         return int(StepReservation.OVERSIZED)
-
-    def push_record_descriptors(self, descriptors: Any) -> None:
-        self._descriptors.extend(tuple(descriptors))
 
     def submit_record_cpu_direct(self, output: Any, entry: Any) -> None:
         if not self._descriptors:
