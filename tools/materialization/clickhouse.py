@@ -14,12 +14,8 @@ import torch
 
 from tools.materialization.metrics import (
     coefficient_of_variation,
-    levenshtein,
     materialize_pathway_windows,
-    pairwise_distance_sum_blockwise,
-    paper_pathway_sequence,
     pathway_consistency,
-    pathway_tokens,
 )
 from dmi.api.v1 import CHClickhouseDriverReadOnly
 
@@ -32,11 +28,6 @@ LOSS_MEAN_ACT = "lm_per_sample_loss"
 LOSS_TOKEN_COUNT_ACT = "lm_per_sample_loss_token_count"
 ATTEMPT_STATUS_ACT = "iteration_attempt_status"
 DEFAULT_PATHWAY_WINDOWS = (20,)
-
-# Preserve the private names used by older analysis scripts while keeping the
-# implementations in the pure metrics module.
-_levenshtein = levenshtein
-_pairwise_distance_sum_blockwise = pairwise_distance_sum_blockwise
 
 TABLE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     "training_scalar": (
@@ -96,22 +87,6 @@ TABLE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("mean_pathway_consistency", "Float64"),
         ("consistency_eps", "Float64"),
     ),
-    "pathway_edit_distance": (
-        ("model_id", "String"),
-        ("run_name", "String"),
-        ("phase", "LowCardinality(String)"),
-        ("training_iteration_id", "UInt64"),
-        ("dataset_id", "Int32"),
-        ("window_size_iterations", "UInt16"),
-        ("effective_window_size_iterations", "UInt16"),
-        ("window_start_iteration", "UInt64"),
-        ("window_end_iteration", "UInt64"),
-        ("sample_count", "UInt32"),
-        ("pair_count", "UInt64"),
-        ("pathway_edit_distance_sum", "Float64"),
-        ("mean_pathway_edit_distance", "Nullable(Float64)"),
-        ("pathway_threshold", "Float64"),
-    ),
 }
 
 TABLE_ORDER_BY = {
@@ -123,10 +98,6 @@ TABLE_ORDER_BY = {
     "expert_load_summary": "(model_id, run_name, phase, layer_id, training_iteration_id)",
     "router_entropy": "(model_id, run_name, phase, layer_id, training_iteration_id)",
     "pathway_consistency": (
-        "(model_id, run_name, phase, dataset_id, "
-        "window_size_iterations, training_iteration_id)"
-    ),
-    "pathway_edit_distance": (
         "(model_id, run_name, phase, dataset_id, "
         "window_size_iterations, training_iteration_id)"
     ),
@@ -158,7 +129,6 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--expected-train-iters", type=int, default=0)
     parser.add_argument("--materialize-pathways", action="store_true")
     parser.add_argument("--pathway-window-size", action="append", type=int, default=None)
-    parser.add_argument("--pathway-threshold", type=float, default=0.7)
     parser.add_argument("--consistency-eps", type=float, default=1e-8)
     parser.add_argument("--expected-layer-count", type=int, default=16)
     parser.add_argument("--expected-expert-count", type=int, default=64)
@@ -314,7 +284,7 @@ def _create_tables(
         "router_entropy",
     )
     if include_pathways:
-        tables += ("pathway_consistency", "pathway_edit_distance")
+        tables += ("pathway_consistency",)
     if drop_existing:
         for table in tables:
             client.execute(f"DROP TABLE IF EXISTS {_q(processed_db)}.{_q(table)}")
@@ -975,20 +945,15 @@ def _materialize_pathway_windows(
     *,
     completed_iteration_ids: Sequence[int],
     consistency_by_dataset_iteration: dict[DatasetIteration, list[float]],
-    pathways_by_dataset_iteration: dict[
-        DatasetIteration, list[tuple[int, ...]]
-    ],
     window_sizes: Sequence[int],
-) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+) -> list[tuple[Any, ...]]:
     return materialize_pathway_windows(
         model_id=args.model_id,
         run_name=args.run_name,
         phase=args.phase,
         completed_iteration_ids=completed_iteration_ids,
         consistency_eps=float(args.consistency_eps),
-        pathway_threshold=float(args.pathway_threshold),
         consistency_by_dataset_iteration=consistency_by_dataset_iteration,
-        pathways_by_dataset_iteration=pathways_by_dataset_iteration,
         window_sizes=window_sizes,
     )
 
@@ -997,7 +962,7 @@ def _materialize_pathways(
     client: Any,
     args: argparse.Namespace,
     accepted_attempts: dict[int, int],
-) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+) -> list[tuple[Any, ...]]:
     completed_iteration_ids = sorted(accepted_attempts)
     samples_by_dataset_iteration = _read_router_probability_samples(
         client,
@@ -1005,9 +970,6 @@ def _materialize_pathways(
         completed_iteration_ids,
     )
     consistency_by_dataset_iteration: dict[DatasetIteration, list[float]] = {}
-    pathways_by_dataset_iteration: dict[
-        DatasetIteration, list[tuple[int, ...]]
-    ] = {}
 
     layers = list(range(int(args.expected_layer_count)))
     weights_by_iteration: dict[int, dict[int, torch.Tensor]] = {}
@@ -1039,21 +1001,11 @@ def _materialize_pathways(
             raise RuntimeError(f"Nonfinite pathway consistency at iteration {iteration}")
         consistency_by_dataset_iteration[(dataset_id, iteration)] = score_values
 
-        iteration_pathways = []
-        for sample_tensor in data:
-            layer_tokens = [
-                pathway_tokens(sample_tensor[layer_no], float(args.pathway_threshold))
-                for layer_no in layers
-            ]
-            iteration_pathways.append(paper_pathway_sequence(layer_tokens))
-        pathways_by_dataset_iteration[(dataset_id, iteration)] = iteration_pathways
-
     window_sizes = tuple(sorted(set(args.pathway_window_size or DEFAULT_PATHWAY_WINDOWS)))
     return _materialize_pathway_windows(
         args,
         completed_iteration_ids=completed_iteration_ids,
         consistency_by_dataset_iteration=consistency_by_dataset_iteration,
-        pathways_by_dataset_iteration=pathways_by_dataset_iteration,
         window_sizes=window_sizes,
     )
 
@@ -1141,8 +1093,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         or args.expected_samples_per_iteration <= 0
     ):
         raise ValueError("Expected expert, hidden, and sample counts must be positive")
-    if not 0.0 < args.pathway_threshold <= 1.0:
-        raise ValueError("--pathway-threshold must be in (0, 1]")
     if not math.isfinite(args.consistency_eps) or args.consistency_eps <= 0.0:
         raise ValueError("--consistency-eps must be finite and positive")
     if args.phase != "train":
@@ -1208,13 +1158,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             "router_entropy": router_entropy_rows,
         }
         if args.materialize_pathways:
-            consistency_rows, distance_rows = _materialize_pathways(
+            rows_by_table["pathway_consistency"] = _materialize_pathways(
                 client,
                 args,
                 accepted_attempts,
             )
-            rows_by_table["pathway_consistency"] = consistency_rows
-            rows_by_table["pathway_edit_distance"] = distance_rows
 
         if not args.drop_existing:
             _replace_run_rows(client, args, tables)

@@ -2296,7 +2296,7 @@ def test_real_megatron_training_health_signals_clickhouse_rows(tmp_path):
                 native_loss,
                 abs=5e-4,
             )
-        for metric_table in ("pathway_consistency", "pathway_edit_distance"):
+        for metric_table in ("pathway_consistency",):
             rows = client.execute(
                 f"""
                 SELECT training_iteration_id, dataset_id, window_size_iterations,
