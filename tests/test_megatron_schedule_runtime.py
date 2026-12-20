@@ -1198,3 +1198,23 @@ def test_disabled_windows_do_not_switch_policy():
     runtime.enter_phase("valid", training_iteration_id_start=1)
     runtime.enter_phase("test", training_iteration_id_start=1)
     runtime.enter_phase("train", training_iteration_id_start=2)
+
+
+@pytest.mark.parametrize("refresh", [True, False])
+def test_backward_scope_entry_refreshes_forward_metadata_for_retained_recompute(refresh):
+    context = DMIMetadataContext(max_num_microbatches=2, max_batch_size=2, num_scopes=1,
+                                 device="cpu")
+    context.refresh_forward_on_backward = refresh
+    runtime = MegatronScheduleRuntime(LocalMetadataPropagator(context))
+    runtime.adaptor = FakeAdaptor()
+    runtime.begin_iteration(2)
+    for microbatch, counts in ((0, [6, 5]), (1, [4, 3])):
+        runtime.set_event("fwd", microbatch, 0)
+        runtime.record_current_microbatch_metadata(torch.tensor(counts), counts, None)
+        runtime.enter_current_scope()
+    assert context.current("valid_count", "fwd", 0).tolist() == [4, 3]
+    runtime.set_event("bwd", 0, 0)  # microbatch 0, scope 0
+    runtime.enter_current_scope()
+    assert context.current("valid_count", "bwd", 0).tolist() == [6, 5]
+    assert context.current("valid_count", "fwd", 0).tolist() == ([6, 5] if refresh else [4, 3])
+    runtime.end_iteration()

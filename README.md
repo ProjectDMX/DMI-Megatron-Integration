@@ -43,6 +43,26 @@ existing behavior. TE graphs already use the non-TE-graph path for evaluation;
 full-iteration graphs keep their separate phase-specific captures. Existing GPU
 recomputation gates are unchanged.
 
+## Activation recomputation
+
+Hooks skip the forward re-runs of activation recomputation by default.
+`--dmi-recompute-hook` names selected hooks that also capture during
+recomputation; `--dmi-no-recompute-hook` forces skipping. Each recomputed
+record repeats its forward record's coordinates with a distinct
+`invocation_id` (0 for the forward, 1 for the recomputation). With such a hook,
+each microbatch's backward first refreshes the forward token-count and packing
+metadata for that microbatch, so recomputed records pack the same tokens and
+samples as the forward. This works with eager execution, DMI local CUDA graphs
+and full-iteration CUDA graphs, for full, selective and MoE-layer
+recomputation. Without activation recomputation, `--dmi-recompute-hook` has no
+effect and rank 0 warns.
+
+Rejected at startup: `--dmi-recompute-hook` with Transformer Engine CUDA graphs
+and activation recomputation (records inside the captured TE backward graph
+would be missing), and the experimental `moe-tp-complete-output` hook with any
+activation recomputation. Expert-output reconstruction reads forward records
+(`invocation_id = 0`) only.
+
 ## Per-token loss hook
 
 Select `--dmi-hook-selection token-loss` with DMI enabled. This separate hook

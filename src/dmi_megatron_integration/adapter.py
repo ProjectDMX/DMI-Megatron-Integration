@@ -1005,6 +1005,10 @@ class MegatronAdaptor:
             if bool(activation_recompute_enabled) and retain_recompute
             else None
         )
+        if metadata_context is not None:
+            # Recompute re-runs retained hooks inside the backward of their
+            # microbatch, after later forwards refilled the forward slot.
+            metadata_context.refresh_forward_on_backward = self.invocation_allocator is not None
 
     def _validate_binding(
         self,

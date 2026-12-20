@@ -2550,3 +2550,22 @@ def test_direct_packed_metadata_for_tuple_and_hook_output_hooks(returned):
     valid, prefix = hook.spec.preprocess(torch.zeros(8, 2, 4)).producer_meta
     assert valid.tolist() == [3, 2]
     assert prefix.tolist() == [0, 3, 5]
+
+
+@pytest.mark.parametrize("model_cls,selection,recompute,expected", [
+    ("TinyModel", "router-summary", True, False),
+    ("TinyNoRecomputeSuppressModel", "loss-summary", True, True),
+    ("TinyNoRecomputeSuppressModel", "loss-summary", False, False),
+])
+def test_attach_refreshes_forward_metadata_only_for_retained_recompute(
+    model_cls, selection, recompute, expected,
+):
+    from dmi_megatron_integration.metadata_context import DMIMetadataContext
+    context = DMIMetadataContext(max_num_microbatches=1, max_batch_size=2, num_scopes=1,
+                                 device="cpu")
+    adaptor = _make_adaptor(FakeEngine(), "train-run",
+                            dims={DimSpec.BATCH: 2, DimSpec.NUM_EXPERTS: 4})
+    adaptor.attach_model(globals()[model_cls](), hook_selection=selection,
+                         metadata_context=context, activation_recompute_enabled=recompute)
+    assert context.refresh_forward_on_backward is expected
+    assert (adaptor.invocation_allocator is not None) is expected

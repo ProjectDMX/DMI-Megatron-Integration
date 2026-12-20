@@ -40,6 +40,7 @@ class _TrainingTensorRow:
     token_start: int
     token_end: int
     dataset_id: int
+    invocation_id: int
     tensor: torch.Tensor
 
 
@@ -73,6 +74,7 @@ def _parse_row(coordinates: tuple, tensor: torch.Tensor) -> _TrainingTensorRow:
         token_start=int(values["token_start"]),
         token_end=int(values["token_end"]),
         dataset_id=int(values["dataset_id"]),
+        invocation_id=int(values["invocation_id"]),
         tensor=tensor,
     )
 
@@ -345,6 +347,9 @@ def reconstruct_moe_clickhouse_rows(
     for act_name in names:
         for coordinates, tensor in rows_by_act[act_name]:
             row = _parse_row(coordinates, tensor)
+            if row.invocation_id != 0:
+                # Rows re-emitted by activation recomputation repeat the forward.
+                continue
             if row.act_name != act_name:
                 raise ValueError(
                     f"Row act_name {row.act_name!r} was supplied under {act_name!r}"

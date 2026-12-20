@@ -287,6 +287,9 @@ class DMIMetadataContext:
         # Set per scope by the schedule runtime: eager packed producers then
         # read the source rows directly, so the packed-count copies are skipped.
         self.skip_packed_current_copies = False
+        # Retained recompute re-runs forward hooks inside a microbatch's
+        # backward; refill the forward slot so they read that microbatch.
+        self.refresh_forward_on_backward = False
         self._source_views: dict[tuple[str, int], torch.Tensor] = {}
         # Packing depends only on the counts; numpy views write pinned staging
         # without building a temporary tensor per field and microbatch.
@@ -571,23 +574,26 @@ class DMIMetadataContext:
         if stream is not None and microbatch_id in self._uploads_pending:
             stream.wait_event(self._upload_events[microbatch_id])
         skip_packed = self.skip_packed_current_copies
-        for name in self._active_field_names:
-            if name not in self._current_buffers or (skip_packed and name == "valid_count"):
-                continue
-            self._current_buffers[name][direction_idx, scope_id].copy_(
-                self._source_buffers[name][microbatch_id]
-            )
-        if self.tp_sequence_sharded_enabled and not skip_packed:
-            local = self._current_buffers["tp_seq_sharded_valid_count"][
-                direction_idx, scope_id
-            ]
-            local.copy_(self._source_buffers["tp_seq_sharded_valid_count"][microbatch_id])
-        for name in () if skip_packed else self._prefix_variants:
-            prefix_name = name + "_prefix"
-            self._current_buffers[prefix_name][direction_idx, scope_id].copy_(
-                self._source_buffers[prefix_name][microbatch_id],
-            )
-        self._scope_microbatches[(direction_idx, scope_id)] = microbatch_id
+        slots = (direction_idx,)
+        if direction_idx == self._direction_to_index[DMIMetadataDirection.BWD.value] \
+                and self.refresh_forward_on_backward:
+            slots = (direction_idx, self._direction_to_index[DMIMetadataDirection.FWD.value])
+        for slot in slots:
+            for name in self._active_field_names:
+                if name not in self._current_buffers or (skip_packed and name == "valid_count"):
+                    continue
+                self._current_buffers[name][slot, scope_id].copy_(
+                    self._source_buffers[name][microbatch_id]
+                )
+            if self.tp_sequence_sharded_enabled and not skip_packed:
+                local = self._current_buffers["tp_seq_sharded_valid_count"][slot, scope_id]
+                local.copy_(self._source_buffers["tp_seq_sharded_valid_count"][microbatch_id])
+            for name in () if skip_packed else self._prefix_variants:
+                prefix_name = name + "_prefix"
+                self._current_buffers[prefix_name][slot, scope_id].copy_(
+                    self._source_buffers[prefix_name][microbatch_id],
+                )
+            self._scope_microbatches[(slot, scope_id)] = microbatch_id
         if stream is not None and "valid_count" in self._pinned_count_buffers:
             self._source_use_events[microbatch_id].record(stream)
             self._sources_used.add(microbatch_id)

@@ -711,3 +711,42 @@ def test_owned_prefix_async_source_and_staging_reuse():
     for counts, (actual_counts, actual_prefix) in zip(cases, snapshots):
         assert actual_counts.cpu().tolist() == list(counts)
         assert actual_prefix.cpu().tolist() == [0, counts[0], counts[0] + counts[1]]
+
+
+@pytest.mark.parametrize("refresh", [True, False])
+def test_backward_entry_refreshes_forward_slot_for_recompute(refresh):
+    from dmi_megatron_integration.metadata_context import segment_metadata_field_spec
+    from tests.test_megatron_adapter import _tp_sequence_distributed_info
+
+    ctx = DMIMetadataContext(
+        max_num_microbatches=2, max_batch_size=3, num_scopes=1,
+        field_specs=[valid_count_field_spec(), segment_metadata_field_spec(2)],
+        dims={DimSpec.SEQ: 8}, device="cpu",
+        megatron_distributed_info=_tp_sequence_distributed_info(
+            tp_rank=1, sequence_parallel_enabled=True,
+        ),
+        tp_sequence_sharded_enabled=True,
+    )
+    ctx.set_active_fields(("valid_count", "segment_metadata"))
+    prefixes = [ctx.register_valid_count_prefix(tp_local=local) for local in (False, True)]
+    ctx.refresh_forward_on_backward = refresh
+    ctx.begin_iteration(2)
+    ctx.ingest_microbatch(0, {"valid_count": [8, 3], "segment_metadata": [0, 5, 5, 8]})
+    ctx.ingest_microbatch(1, {"valid_count": [2, 6], "segment_metadata": [0, 2, 2, 6]})
+    names = ["valid_count", "tp_seq_sharded_valid_count", "segment_metadata", *prefixes]
+
+    def slot(direction):
+        return {name: ctx.current(name, direction, 0).tolist() for name in names}
+
+    ctx.enter_scope("fwd", 0, 0)
+    microbatch0 = slot("fwd")
+    ctx.enter_scope("fwd", 0, 1)
+    microbatch1 = slot("fwd")
+    assert microbatch0 != microbatch1
+    ctx.enter_scope("bwd", 0, 0)  # Recompute of microbatch 0 runs inside its backward.
+
+    assert slot("bwd") == microbatch0
+    assert slot("fwd") == (microbatch0 if refresh else microbatch1)
+    assert ctx._scope_microbatches[(0, 0)] == (0 if refresh else 1)
+    ctx.enter_scope("fwd", 0, 1)
+    assert slot("fwd") == microbatch1

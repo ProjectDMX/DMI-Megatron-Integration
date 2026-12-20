@@ -937,13 +937,11 @@ def _apply_recompute_hook_policy(
             "DMI recompute policy names resolve to no selected HookPointV1: "
             f"{sorted(unresolved)}"
         )
-    if recompute_names:
-        raise NotImplementedError(
-            "DMI recomputation offloading is temporarily disabled: stale packing "
-            "metadata must be fixed before enabling --dmi-recompute-hook."
-        )
     for binding in hooks:
-        if set(_megatron_hook_spec(binding.hook).enabled_by) & set(no_recompute_names):
+        enabled_by = set(_megatron_hook_spec(binding.hook).enabled_by)
+        if enabled_by & set(recompute_names):
+            binding.hook.suppress_recompute = False
+        elif enabled_by & set(no_recompute_names):
             binding.hook.suppress_recompute = True
 
 
@@ -1049,7 +1047,6 @@ def _install_token_loss_hook(model: Any) -> None:
                 need_token_range=True,
             ),
             hook_phase=HookPhase.FWD,
-            suppress_recompute=False,
         )
 
 
@@ -1131,7 +1128,6 @@ def _install_loss_summary_hook(
                     supported_layouts=supported_layouts,
                 ),
                 hook_phase=HookPhase.FWD,
-                suppress_recompute=False,
             ),
         )
 
@@ -2785,6 +2781,20 @@ def setup_megatron_dmi(
                 cp_world_size=cp_world,
                 rank=rank,
             )
+        # Megatron resolves --moe-layer-recompute only on the model config.
+        activation_recompute = getattr(model_config, "recompute_granularity", None) is not None
+        if _parse_hook_policy_list(cfg.recompute_hook, option="--dmi-recompute-hook"):
+            if activation_recompute and getattr(args, "cuda_graph_impl", None) == "transformer_engine":
+                # Recompute inside a captured TE backward graph emits nothing.
+                raise ValueError(
+                    "--dmi-recompute-hook is not supported with Transformer Engine CUDA graphs "
+                    "and activation recomputation"
+                )
+            if not activation_recompute and rank == 0:
+                _print_warning(
+                    "[DMI] WARNING: --dmi-recompute-hook has no effect because activation "
+                    "recomputation is off"
+                )
         _apply_recompute_hook_policy(
             selected_model_hooks,
             selected_names=selected_hooks | (
@@ -3033,9 +3043,7 @@ def setup_megatron_dmi(
             iteration_hooks=iteration_hooks,
             current_phase_tensor=current_phase_tensor,
             metadata_context=runtime.propagator.context,
-            activation_recompute_enabled=(
-                getattr(args, "recompute_granularity", None) is not None
-            ),
+            activation_recompute_enabled=activation_recompute,
             active_input_layout=active_input_layout,
         )
         if cfg.eager_direct_packed_metadata:

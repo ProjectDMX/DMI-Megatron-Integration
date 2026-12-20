@@ -2216,7 +2216,7 @@ def test_setup_loss_summary_installs_only_selected_hook():
 
     assert handle is not None
     assert hasattr(model[0], "dmi_lm_per_sample_loss")
-    assert model[0].dmi_lm_per_sample_loss.suppress_recompute is False
+    assert model[0].dmi_lm_per_sample_loss.suppress_recompute is True
     loss_policy = _megatron_hook_spec(model[0].dmi_lm_per_sample_loss)
     assert loss_policy.shard_policy is ShardPolicy.DP_SHARDED
     assert loss_policy.need_token_range is False
@@ -2261,6 +2261,7 @@ def test_setup_token_loss_is_independent_from_loss_summary(selection):
         if "token-loss" in selected:
             hook = model[0].dmi_lm_per_token_loss
             policy = _megatron_hook_spec(hook)
+            assert hook.suppress_recompute is True
             assert hook.spec.preprocess is None
             assert hook.spec.outputs[0].storage is OutputStorage.TENSOR
             assert hook.spec.outputs[0].transport_type is TransportType.IDENTITY
@@ -2759,7 +2760,7 @@ def test_router_weights_supports_dp_replica_capture():
         handle.close()
 
 
-def test_recompute_hook_policy_preserves_defaults_and_allows_suppression():
+def test_recompute_hook_policy_preserves_defaults_and_applies_both_overrides():
     retain = _policy_binding("retain-me", suppress_recompute=True)
     suppress = _policy_binding("suppress-me", suppress_recompute=False)
     unchanged = _policy_binding("unchanged", suppress_recompute=False)
@@ -2767,29 +2768,75 @@ def test_recompute_hook_policy_preserves_defaults_and_allows_suppression():
     _apply_recompute_hook_policy(
         [retain, suppress, unchanged],
         selected_names={"retain-me", "suppress-me", "unchanged"},
-        recompute_names_raw=None,
+        recompute_names_raw="retain-me",
         no_recompute_names_raw="suppress-me",
     )
 
-    assert retain.hook.suppress_recompute is True
+    assert retain.hook.suppress_recompute is False
     assert suppress.hook.suppress_recompute is True
     assert unchanged.hook.suppress_recompute is False
 
 
-def test_recompute_hook_policy_rejects_retention_before_mutating_hooks():
-    retain = _policy_binding("retain-me", suppress_recompute=True)
-    suppress = _policy_binding("suppress-me", suppress_recompute=False)
+def _loss_summary_setup(*, recompute_hook=None, recompute_granularity=None, cuda_graph_impl=None):
+    model = [TinyModel()]
+    handle = setup_megatron_dmi(
+        model,
+        args=SimpleNamespace(global_batch_size=4, micro_batch_size=2,
+                             recompute_granularity=None, cuda_graph_impl=cuda_graph_impl),
+        model_config=SimpleNamespace(recompute_granularity=recompute_granularity),
+        explicit_config=MegatronDMIConfig(
+            enabled=True, hook_selection="loss-summary", model_id="run",
+            dataset_provenance_mode=CONSTANT_PROVENANCE, recompute_hook=recompute_hook,
+        ),
+        parallel_state_module=FakeParallelState(dp_world=1),
+        dist_module=FakeDist(initialized=False),
+        unwrap_fn=lambda x: x,
+        engine_factory=_fake_engine_factory,
+        adaptor_cls=FakeAdaptor,
+        device="cpu",
+    )
+    return model, handle
 
-    with pytest.raises(NotImplementedError, match="stale packing metadata must be fixed"):
-        _apply_recompute_hook_policy(
-            [retain, suppress],
-            selected_names={"retain-me", "suppress-me"},
-            recompute_names_raw="retain-me",
-            no_recompute_names_raw="suppress-me",
-        )
 
-    assert retain.hook.suppress_recompute is True
-    assert suppress.hook.suppress_recompute is False
+@pytest.mark.parametrize("granularity", [None, "selective", "full"])
+@pytest.mark.parametrize("recompute_hook", [None, "loss-summary"])
+def test_setup_reads_activation_recompute_from_the_model_config(granularity, recompute_hook, capsys):
+    FakeAdaptor.instances.clear()
+    model, handle = _loss_summary_setup(recompute_hook=recompute_hook,
+                                        recompute_granularity=granularity)
+    try:
+        attach = FakeAdaptor.instances[0].attach_calls[0]
+        assert attach["activation_recompute_enabled"] is (granularity is not None)
+        assert model[0].dmi_lm_per_sample_loss.suppress_recompute is (recompute_hook is None)
+        warnings = [line for line in capsys.readouterr().err.splitlines() if "no effect" in line]
+        if recompute_hook is not None and granularity is None:
+            assert warnings == [
+                "[DMI] WARNING: --dmi-recompute-hook has no effect because activation "
+                "recomputation is off"
+            ]
+        else:
+            assert warnings == []
+    finally:
+        handle.close()
+
+
+@pytest.mark.parametrize("cuda_graph_impl,recompute_hook,granularity,rejected", [
+    ("transformer_engine", "loss-summary", "full", True),
+    ("transformer_engine", None, "full", False),
+    ("transformer_engine", "loss-summary", None, False),
+    ("local", "loss-summary", "full", False),
+])
+def test_setup_refuses_retained_recompute_with_te_cuda_graphs(
+    cuda_graph_impl, recompute_hook, granularity, rejected,
+):
+    if rejected:
+        with pytest.raises(ValueError, match="Transformer Engine CUDA graphs"):
+            _loss_summary_setup(recompute_hook=recompute_hook, recompute_granularity=granularity,
+                                cuda_graph_impl=cuda_graph_impl)
+        return
+    _, handle = _loss_summary_setup(recompute_hook=recompute_hook, recompute_granularity=granularity,
+                                    cuda_graph_impl=cuda_graph_impl)
+    handle.close()
 
 
 @pytest.mark.parametrize(
