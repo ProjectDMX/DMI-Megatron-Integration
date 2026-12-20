@@ -89,6 +89,11 @@ class MegatronScheduleRuntime:
         self._full_iteration_capture_valid_counts: list[list[int] | None] | None = None
         self._full_iteration_metadata_preloaded = False
         self._logical_training_iteration_id: int | None = None
+        # Global batch id of the last finished training iteration, and whether
+        # the open train segment has begun one; exact-resume checkpoints are
+        # checked against them rather than against the current phase position.
+        self._last_finished_training_id: int | None = None
+        self._iteration_begun_in_phase = False
         self._active_attempt_id: int | None = None
         self._next_attempt_id = 0
         self._d2h_windows_enabled = False
@@ -294,29 +299,43 @@ class MegatronScheduleRuntime:
             raise RuntimeError("DMI checkpoint requires no active full-iteration capture")
         if self._full_iteration_metadata_preloaded:
             raise RuntimeError("DMI checkpoint found preloaded full-iteration metadata")
-        if self.phase != "train" or not self._phase_open:
-            raise RuntimeError("the first DMI exact-resume path checkpoints train phase only")
+        if not self._phase_open:
+            raise RuntimeError("DMI exact-resume checkpoint requires an open phase")
+        finished = self._last_finished_training_id
+        if self.phase == "train":
+            # Either the segment ran the checkpointed iteration, or it was just
+            # re-entered after evaluation and has not begun the next one.
+            segment_ok = (self._iteration_begun_in_phase or finished is None
+                          or self._phase_global_start == finished + 1)
+        else:
+            segment_ok = self._phase_training_iteration_id == checkpoint_iteration
+        if not segment_ok:
+            raise RuntimeError(
+                f"DMI cannot checkpoint iteration {checkpoint_iteration} in the open "
+                f"{self.phase} phase"
+            )
         accepted = sum(status == 1 for status in self._attempt_statuses.values())
         aborted = sum(status == -1 for status in self._attempt_statuses.values())
-        normal_boundary = self.global_batch_id == checkpoint_iteration and accepted == 1
-        rerun_boundary = self.global_batch_id == checkpoint_iteration + 1 and aborted == 1
+        normal_boundary = finished == checkpoint_iteration and accepted == 1
+        rerun_boundary = finished == checkpoint_iteration + 1 and aborted == 1
         if not normal_boundary and not rerun_boundary:
             raise RuntimeError(
                 "DMI capture iteration disagrees with the checkpoint boundary: "
-                f"capture={self.global_batch_id}, checkpoint={checkpoint_iteration}, "
+                f"capture={finished}, checkpoint={checkpoint_iteration}, "
                 f"accepted={accepted}, aborted={aborted}"
             )
+        next_batch = dict(self._next_phase_global_batch_id)
+        next_eval = dict(self._next_eval_index)
+        if self.phase in next_batch:  # An open evaluation pass counts as completed.
+            next_batch[self.phase] = int(self.global_batch_id)
+            next_eval[self.phase] = int(self._phase_eval_index) + 1
         return {
             "schema_version": _SCHEDULE_RESUME_STATE_VERSION,
             "next_training_global_batch_id": checkpoint_iteration + 1,
-            "next_validation_global_batch_id": int(
-                self._next_phase_global_batch_id["valid"]
-            ),
-            "next_test_global_batch_id": int(
-                self._next_phase_global_batch_id["test"]
-            ),
-            "next_validation_eval_index": int(self._next_eval_index["valid"]),
-            "next_test_eval_index": int(self._next_eval_index["test"]),
+            "next_validation_global_batch_id": int(next_batch["valid"]),
+            "next_test_global_batch_id": int(next_batch["test"]),
+            "next_validation_eval_index": int(next_eval["valid"]),
+            "next_test_eval_index": int(next_eval["test"]),
         }
 
     def load_exact_resume_state_dict(
@@ -371,6 +390,8 @@ class MegatronScheduleRuntime:
         self._next_phase_global_batch_id = phase_ids
         self._next_eval_index = eval_indices
         self._logical_training_iteration_id = None
+        self._last_finished_training_id = checkpoint_iteration
+        self._iteration_begun_in_phase = False
         self._active_attempt_id = None
         self._next_attempt_id = 0
         self._attempt_statuses.clear()
@@ -410,6 +431,7 @@ class MegatronScheduleRuntime:
         if global_batch_id < 1:
             raise ValueError("DMI training global_batch_id must be positive")
         self._logical_training_iteration_id = global_batch_id
+        self._iteration_begun_in_phase = True
         self.global_batch_id = global_batch_id
         self._active_attempt_id = None
         self._next_attempt_id = 0
@@ -498,6 +520,7 @@ class MegatronScheduleRuntime:
             )
         completed_iteration = int(self._logical_training_iteration_id)
         self._logical_training_iteration_id = None
+        self._last_finished_training_id = completed_iteration
         interval = int(self._flush_every_n_train_iters)
         if accepted == 1 and interval > 0 and completed_iteration % interval == 0:
             flush_callback = self._iteration_flush_callback
@@ -590,6 +613,7 @@ class MegatronScheduleRuntime:
         self.global_batch_id = global_start
         self._phase_training_iteration_id = training_start
         self._phase_eval_index = eval_index
+        self._iteration_begun_in_phase = False
         if phase in self._last_eval_pass:
             self._last_eval_pass[phase] = (training_start, eval_index)
         self._phase_expected_count = 0
