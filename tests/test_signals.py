@@ -337,3 +337,30 @@ def test_final_validation_after_last_in_loop_validation_is_its_own_event(storage
     events = [e for e in poller.candidates() if e.event == 'validation_end']
     assert [(e.training_iteration, e.eval_index) for e in events] == [(4, 0), (4, 1)]
     assert [(poller.ready(e).start, poller.ready(e).end) for e in events] == [(1, 3), (3, 5)]
+
+
+def test_layers_scope_keeps_model_level_rows(storage):
+    seed(storage, 'data', [('layer_no', 'Int64'), ('value', 'Float64')],
+         [{'layer_no': 2, 'value': 2.0}, {'layer_no': 3, 'value': 3.0}, {'layer_no': -1, 'value': -1.0}])
+    event = Event('r', 'validation_end', 'valid', 1)
+
+    def layers(query):
+        return sorted(row.layer_no for row in storage.read(query, event, {}))
+
+    assert layers({'from': {'table': 'data'}, 'select': ['*'], 'scope': {'layers': [-1]}}) == [-1, 3]
+    assert layers({'from': {'table': 'data'}, 'select': ['*'], 'scope': {'layers': [-1]},
+                   'where': {'layer_no': {'ge': 0}}}) == [3]
+
+
+@pytest.mark.parametrize('phase', ['train', 'valid'])
+def test_phase_range_reads_advancing_attempts_only(storage, phase):
+    coords = capture_tables(storage)
+    attempts = {'train': [(1, 0, 1), (2, 0, 0), (2, 1, 1), (3, 0, 1)],
+                'valid': [(1, 0, 1), (2, 0, 1), (3, 0, 1)]}[phase]
+    for batch, attempt, status in attempts:
+        payload(storage, coords, 0, attempt, batch=batch, phase=phase)
+        iteration_meta(storage, 0, attempt, 1, status=status, batch=batch, phase=phase)
+    event = Event('r', 'phase_end' if phase == 'train' else 'validation_end', phase, 3, start=1, end=4)
+    rows = storage.read({'from': {'table': 'raw'}, 'select': ['*'], 'scope': {'event': 'current'}}, event, {})
+    expected = [(b, a) for b, a, status in attempts if status == 1]
+    assert sorted((r.global_batch_id, r.attempt_id) for r in rows) == expected

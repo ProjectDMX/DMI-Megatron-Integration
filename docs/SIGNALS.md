@@ -87,9 +87,12 @@ See [`examples/signals/monitoring.yaml`](../examples/signals/monitoring.yaml) an
   are bound as parameters. `order_by` is a list of column names; otherwise row
   order is unspecified.
 - `scope.event: current` restricts captured inputs to the root's iteration and
-  accepted attempt, or phase batch range. `scope.phase` and `scope.layers`
-  filter stored coordinates. Omitted layers mean all layers. `[-1]` means the
-  final zero-based global layer.
+  accepted attempt, or the phase batch range (advancing attempts only).
+  `scope.phase` and `scope.layers` filter stored coordinates. Omitted layers
+  mean all layers. `[-1]` means the final zero-based global layer.
+  `scope.layers` does not filter model-level rows (`layer_no = -1`: losses,
+  vocab logits, `resid_final`, `grad_norm`, attempt status); exclude them with
+  `where: {layer_no: {ge: 0}}`.
 - `scope.training_iteration: {through: k}` is inclusive. For captured validation
   records, the query uses iteration metadata to map phase-local batch IDs to
   training iterations. It includes advancing attempts only. Each producer has

@@ -238,7 +238,9 @@ class ClickHouseStorage:
                     if index < 0 or (self.num_layers is not None and index >= self.num_layers):
                         raise ValueError('Layer index outside model')
                     layers.append(index)
-                conditions.append(field('layer_no') + ' IN ' + bind(tuple(layers)))
+                # Model-level rows (layer_no = -1) belong to no layer and are kept.
+                conditions.append('(' + field('layer_no') + ' IN ' + bind(tuple(layers))
+                                  + ' OR ' + field('layer_no') + ' = -1)')
             if scope.get('event') == 'current':
                 if 'phase' in columns:
                     conditions.append(field('phase') + ' = ' + bind(event.phase))
@@ -249,6 +251,17 @@ class ClickHouseStorage:
                             conditions.append(field('attempt_id') + ' = ' + bind(event.attempt_id))
                     else:
                         conditions.extend([field('global_batch_id') + ' >= ' + bind(event.start), field('global_batch_id') + ' < ' + bind(event.end)])
+                        if {'phase', 'global_batch_id', 'attempt_id', 'model_id'} <= columns:
+                            # Advancing attempts only, as for iteration_end and training_iteration.
+                            meta = self.table(self.base_table + '_iteration_metadata')
+                            predicates = ['model_id = ' + bind(event.run_id), 'status = 1',
+                                          'phase = ' + bind(event.phase),
+                                          'global_batch_id >= ' + bind(event.start),
+                                          'global_batch_id < ' + bind(event.end)]
+                            keys = ('phase', 'global_batch_id', 'attempt_id')
+                            conditions.append('tuple(' + ', '.join(field(k) for k in keys) + ') IN (SELECT '
+                                              + ', '.join(quote(k) for k in keys) + ' FROM ' + meta
+                                              + ' WHERE ' + ' AND '.join(predicates) + ')')
                 elif 'training_iteration_id' in columns:
                     conditions.append(field('training_iteration_id') + ' = ' + bind(event.training_iteration))
             if 'training_iteration' in scope:
