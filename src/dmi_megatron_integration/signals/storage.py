@@ -326,6 +326,27 @@ class ClickHouseStorage:
             result.append(decode_rows(data, columns))
         return tuple(result)
 
+    _COMPLETE_COLUMNS = (('run_id', 'String'), ('signal_name', 'String'), ('event', 'String'),
+                         ('phase', 'String'), ('training_iteration', 'Int64'),
+                         ('global_batch_id', 'Int64'), ('eval_index', 'Int32'))
+
+    def _complete_table(self):
+        name = self.base_table + '_signal_complete'
+        self.create(name, self._COMPLETE_COLUMNS)
+        return name
+
+    def load_completed(self, run_id):
+        """(signal_name, event, phase, training_iteration, global_batch_id, eval_index) rows of a run."""
+        rows = self.client.execute(
+            'SELECT signal_name, event, phase, training_iteration, global_batch_id, eval_index FROM '
+            f'{self.table(self._complete_table())} WHERE run_id=%(run)s', {'run': run_id})
+        return {tuple(row) for row in rows}
+
+    def record_completed(self, run_id, keys):
+        names = [n for n, _ in self._COMPLETE_COLUMNS]
+        rows = [dict(zip(names, (run_id,) + tuple(key))) for key in keys]
+        self._insert(self._complete_table(), rows, self._COMPLETE_COLUMNS)
+
     def save_cache(self, signal, run_id, results):
         # A single worker owns a run. Completion is published only after all outputs,
         # including empty outputs. Clear remnants of any interrupted previous attempt.

@@ -1,5 +1,6 @@
 """Signal contract tests; optional real ClickHouse tests run on CPU only."""
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 import json
 import os
@@ -364,3 +365,133 @@ def test_phase_range_reads_advancing_attempts_only(storage, phase):
     rows = storage.read({'from': {'table': 'raw'}, 'select': ['*'], 'scope': {'event': 'current'}}, event, {})
     expected = [(b, a) for b, a, status in attempts if status == 1]
     assert sorted((r.global_batch_id, r.attempt_id) for r in rows) == expected
+
+
+FAIL_ROOT = []
+
+
+def failing_identity(rows):
+    CALLS.append('failing_identity')
+    if FAIL_ROOT:
+        raise RuntimeError('root failed')
+    return (rows,)
+
+
+class _ReadyPoller:
+    def __init__(self, events, run_id='r'):
+        self.run_id = run_id
+        self.events = events
+
+    def candidates(self):
+        return list(self.events)
+
+    def ready(self, event):
+        return replace(event, start=event.training_iteration, end=event.training_iteration + 1)
+
+
+def _value_columns():
+    return [{'name': 'id', 'type': 'Int64'}, {'name': 'value', 'type': 'Float64'}]
+
+
+def _rows(storage, table):
+    if storage.client.execute('EXISTS TABLE ' + storage.table(table)) == [(0,)]:
+        return 0
+    return storage.client.execute('SELECT count() FROM ' + storage.table(table))[0][0]
+
+
+def test_restarted_worker_skips_completed_events(storage):
+    CALLS.clear()
+    seed(storage, 'data', [('id', 'Int64'), ('value', 'Float64')], [{'id': 1, 'value': 2.0}])
+    one = declaration('one', outputs=[{'table': 'one_out', 'columns': _value_columns()}])
+    two = declaration('two', outputs=[{'table': 'two_out', 'columns': _value_columns()}])
+    registry = parse_config({'signals': [one, two]})
+    poller = _ReadyPoller([Event('r', 'validation_end', 'valid', i) for i in (1, 2, 3)])
+    assert len(SignalWorker(registry, storage).poll_once(poller)) == 6
+    assert CALLS == ['identity'] * 6
+    assert SignalWorker(registry, storage).poll_once(poller) == []
+    assert CALLS == ['identity'] * 6
+    assert (_rows(storage, 'one_out'), _rows(storage, 'two_out')) == (3, 3)
+
+
+def test_failing_root_writes_nothing_for_its_event(storage):
+    CALLS.clear()
+    seed(storage, 'data', [('id', 'Int64'), ('value', 'Float64')], [{'id': 1, 'value': 2.0}])
+    upstream = declaration('up', 'on_demand', outputs=[{'table': 'up_out', 'columns': _value_columns()},
+                                                       {'signal': 'v', 'columns': _value_columns()}])
+    upstream['transform'] = 'tests.test_signals:pair'
+    root = declaration(source={'signal': 'v'}, transform='failing_identity',
+                       outputs=[{'table': 'root_out', 'columns': _value_columns()}])
+    registry = parse_config({'signals': [root, upstream]})
+    poller = _ReadyPoller([Event('r', 'validation_end', 'valid', 1)])
+    FAIL_ROOT.append(True)
+    try:
+        with pytest.raises(RuntimeError, match='root failed'):
+            SignalWorker(registry, storage).poll_once(poller)
+    finally:
+        FAIL_ROOT.clear()
+    assert (_rows(storage, 'up_out'), _rows(storage, 'root_out')) == (0, 0)
+    assert _rows(storage, 'raw_signal_complete') == 0
+    assert len(SignalWorker(registry, storage).poll_once(poller)) == 1
+    assert (_rows(storage, 'up_out'), _rows(storage, 'root_out')) == (1, 1)
+
+
+def pair(rows):
+    CALLS.append('pair')
+    return (rows, rows)
+
+
+def test_empty_result_is_recorded_and_not_recomputed(storage):
+    CALLS.clear()
+    seed(storage, 'data', [('id', 'Int64'), ('value', 'Float64')], [])
+    registry = parse_config({'signals': [declaration()]})
+    poller = _ReadyPoller([Event('r', 'validation_end', 'valid', 1)])
+    assert len(SignalWorker(registry, storage).poll_once(poller)) == 1
+    assert SignalWorker(registry, storage).poll_once(poller) == []
+    assert CALLS == ['identity']
+
+
+def test_on_demand_table_output_is_written_once_per_event(storage):
+    CALLS.clear()
+    seed(storage, 'data', [('id', 'Int64'), ('value', 'Float64')], [{'id': 1, 'value': 2.0}])
+    upstream = declaration('up', 'on_demand', transform='pair',
+                           outputs=[{'table': 'up_out', 'columns': _value_columns()},
+                                    {'signal': 'v', 'columns': _value_columns()}])
+    one = declaration('one', source={'signal': 'v'}, outputs=[{'table': 'one_out', 'columns': _value_columns()}])
+    two = declaration('two', source={'signal': 'v'}, outputs=[{'table': 'two_out', 'columns': _value_columns()}])
+    registry = parse_config({'signals': [one, two, upstream]})
+    SignalWorker(registry, storage).poll_once(_ReadyPoller([Event('r', 'validation_end', 'valid', 1)]))
+    assert CALLS.count('pair') == 1
+    assert (_rows(storage, 'up_out'), _rows(storage, 'one_out'), _rows(storage, 'two_out')) == (1, 1, 1)
+
+
+def test_cache_marker_is_not_written_for_a_failing_event(storage):
+    CALLS.clear()
+    seed(storage, 'data', [('id', 'Int64'), ('value', 'Float64')], [{'id': 1, 'value': 2.0}])
+    upstream = declaration('up', 'on_demand', transform='pair',
+                           outputs=[{'table': 'up_out', 'columns': _value_columns()},
+                                    {'signal': 'v', 'columns': _value_columns()}])
+    upstream['cache'] = {'mode': 'once'}
+    root = declaration(source={'signal': 'v'}, transform='failing_identity',
+                       outputs=[{'table': 'root_out', 'columns': _value_columns()}])
+    registry = parse_config({'signals': [root, upstream]})
+    poller = _ReadyPoller([Event('r', 'validation_end', 'valid', 1)])
+    FAIL_ROOT.append(True)
+    try:
+        with pytest.raises(RuntimeError, match='root failed'):
+            SignalWorker(registry, storage).poll_once(poller)
+    finally:
+        FAIL_ROOT.clear()
+    assert _rows(storage, 'up_out') == 0
+    assert _rows(storage, 'raw_signal_cache_once_complete') == 0
+    SignalWorker(registry, storage).poll_once(poller)
+    assert (_rows(storage, 'up_out'), _rows(storage, 'root_out')) == (1, 1)
+
+
+def test_completion_rows_are_per_run(storage):
+    CALLS.clear()
+    seed(storage, 'data', [('id', 'Int64'), ('value', 'Float64')], [{'id': 1, 'value': 2.0}])
+    registry = parse_config({'signals': [declaration()]})
+    SignalWorker(registry, storage).poll_once(_ReadyPoller([Event('r', 'validation_end', 'valid', 1)]))
+    other = _ReadyPoller([Event('other', 'validation_end', 'valid', 1)], run_id='other')
+    assert len(SignalWorker(registry, storage).poll_once(other)) == 1
+    assert CALLS == ['identity', 'identity']

@@ -5,11 +5,23 @@ from .events import matches
 from .storage import normalize_rows
 
 
+def event_key(event):
+    """The candidate fields that identify one root event of a run."""
+    return (event.event, event.phase, int(event.training_iteration),
+            int(event.global_batch_id), int(event.eval_index))
+
+
 class SignalWorker:
     def __init__(self, registry, storage):
         self.registry = registry
         self.storage = storage
-        self._completed = set()
+        # (signal_name, *event_key) per run, rebuilt from ClickHouse on first use.
+        self._completed = {}
+
+    def _completed_for(self, run_id):
+        if run_id not in self._completed:
+            self._completed[run_id] = self.storage.load_completed(run_id)
+        return self._completed[run_id]
 
     def execute(self, name, event):
         root = self.registry.signals[name]
@@ -17,7 +29,13 @@ class SignalWorker:
             raise ValueError('An on-demand Signal cannot be a root')
         if not matches(root.trigger, event):
             return None
-        memo = {}
+        return self._execute_event([root], event)[name]
+
+    def _execute_event(self, roots, event):
+        """Run all roots of one event with one memo; publish outputs only if all succeed."""
+        completed = self._completed_for(event.run_id)
+        key = event_key(event)
+        memo, writes, caches = {}, [], []
         def invoke(signal):
             if signal.name in memo:
                 return memo[signal.name]
@@ -37,28 +55,35 @@ class SignalWorker:
             if not isinstance(returned, (tuple, list)) or len(returned) != len(signal.outputs):
                 raise ValueError(f'{signal.name}: return one row collection per output mapping')
             results = tuple(normalize_rows(rows, output.columns) for rows, output in zip(returned, signal.outputs))
-            for output, rows in zip(signal.outputs, results):
-                if output.kind == 'table':
-                    self.storage.write(output, rows)
+            if (signal.name,) + key not in completed:
+                writes.extend((output, rows) for output, rows in zip(signal.outputs, results) if output.kind == 'table')
             if signal.cache_once:
-                self.storage.save_cache(signal, event.run_id, results)
+                caches.append((signal, results))
             memo[signal.name] = results
             return results
-        return invoke(root)
+        returned = {root.name: invoke(root) for root in roots}
+        for output, rows in writes:
+            self.storage.write(output, rows)
+        for signal, results in caches:
+            self.storage.save_cache(signal, event.run_id, results)
+        new = [(name,) + key for name in memo if (name,) + key not in completed]
+        self.storage.record_completed(event.run_id, new)
+        completed.update(new)
+        return returned
 
     def poll_once(self, poller):
         executed = []
+        completed = self._completed_for(poller.run_id)
         for candidate in poller.candidates():
-            pending = [s for s in self.registry.signals.values() if matches(s.trigger, candidate) and (s.name, candidate) not in self._completed]
+            key = event_key(candidate)
+            pending = [s for s in self.registry.signals.values() if matches(s.trigger, candidate) and (s.name,) + key not in completed]
             if not pending:
                 continue
             event = poller.ready(candidate)
             if event is None:
                 continue
-            for signal in pending:
-                self.execute(signal.name, event)
-                self._completed.add((signal.name, candidate))
-                executed.append((signal.name, event))
+            self._execute_event(pending, event)
+            executed.extend((signal.name, event) for signal in pending)
         return executed
 
     def run(self, poller, *, interval=0.1, stop=None):

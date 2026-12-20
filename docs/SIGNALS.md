@@ -64,10 +64,18 @@ ranks**, including ranks with zero payloads, from the known launch topology.
 `DMX_DB_PASSWORD`. Put user transform modules on `PYTHONPATH`. The worker prints
 Grafana SELECT statements for persisted outputs at startup.
 
-One worker owns a run's Signal configuration. This implementation does not
-coordinate concurrent workers or promise exactly-once application writes across
-a process crash. Successful roots are remembered within the worker process;
-`cache.mode: once` results survive worker restarts in ClickHouse.
+One worker owns a run's Signal configuration; concurrent workers are not
+coordinated. All roots of one event run together and share each on-demand
+Signal's result, so an on-demand Signal's table rows are written once per event
+however many roots read it. Table outputs are written only after every root of
+the event has returned; a failing event writes none of its outputs. Completed
+events are recorded per Signal in `<base>_signal_complete` and skipped after a
+restart. If the process is killed after an event's outputs are written and
+before its completion rows, that event is written again after the restart.
+Changing a Signal's transform or YAML does not recompute recorded events; to
+recompute, delete that run's rows of the Signal from its output tables and from
+`<base>_signal_complete`. `cache.mode: once` results survive worker restarts in
+ClickHouse.
 
 ## YAML and transform contract
 
@@ -132,6 +140,8 @@ The worker caches the full result before consumer filtering. An internal
 counts, including empty outputs. Partial writes without a completion marker are
 cleared before a retry. A cache hit bypasses the producer's input queries and
 numerical function. Ordinary virtual results are never persisted this way.
+The marker is written with the event's other outputs, after all its roots
+succeed. Event completion is recorded separately in `<base>_signal_complete`.
 
 ## Capture metadata and readiness
 
