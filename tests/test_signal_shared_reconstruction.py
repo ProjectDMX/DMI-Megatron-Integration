@@ -4,12 +4,12 @@ import itertools
 import pytest
 import torch
 
-from dmi_megatron_integration.hooks.megatron_qk_weights import qk_weight_from_fused_qkv
 from dmi_megatron_integration.hooks.megatron_router_summary import (
     router_probs_mean_from_logits, router_token_entropy_mean_from_logits,
     expert_token_count_from_routing_map,
 )
 from dmi_megatron_integration.hooks.megatron_vocab_logits import vocab_logits_topk_by_sample
+from tests.test_megatron_qk_weights import qk_weight_from_fused_qkv
 from dmi_megatron_integration.materialization import reconstruction as merge
 from dmi_megatron_integration.signals import Row
 from tests.test_signals import storage
