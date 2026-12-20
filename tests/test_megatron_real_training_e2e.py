@@ -458,6 +458,28 @@ def _build_tiny_indexed_gpt_dataset(prefix: Path, *, token_offset: int) -> None:
     builder.finalize(str(prefix) + ".idx")
 
 
+def _build_varying_valid_count_indexed_gpt_dataset(prefix: Path, *, seq_length: int) -> None:
+    """Write one sequence-length document per sample with a distinct valid count.
+
+    Document ``d`` ends with ``d`` pad tokens. Under ``NullTokenizer`` the
+    dataset pad id is ``-1``, so the valid count of the sample built from
+    document ``d`` is ``seq_length - d``.
+    """
+    sys.path.insert(0, str(MEGATRON_ROOT))
+    try:
+        from megatron.core.datasets.indexed_dataset import IndexedDatasetBuilder
+    finally:
+        sys.path.pop(0)
+
+    builder = IndexedDatasetBuilder(str(prefix) + ".bin", dtype=numpy.int32)
+    for document_id in range(seq_length):
+        tokens = numpy.full(seq_length, -1, dtype=numpy.int32)
+        valid = seq_length - document_id
+        tokens[:valid] = ((numpy.arange(valid) + document_id) % 120) + 1
+        builder.add_document(tokens, [tokens.size])
+    builder.finalize(str(prefix) + ".idx")
+
+
 def _expected_phase_counts(
     *,
     train_iters: int,
@@ -3207,7 +3229,7 @@ def test_real_megatron_pp2_rerun_reuses_logical_training_ids(tmp_path):
 @pytest.mark.slow
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Real Megatron recompute E2E needs CUDA")
 @pytest.mark.parametrize(
-    ("case_name", "train_iters", "moe_args", "execution_args"),
+    ("case_name", "train_iters", "moe_args", "execution_args", "layout"),
     [
         pytest.param(
             "eager_full_recompute",
@@ -3225,6 +3247,7 @@ def test_real_megatron_pp2_rerun_reuses_logical_training_ids(tmp_path):
                 "--hidden-dropout",
                 "0",
             ],
+            None,
             id="eager",
         ),
         pytest.param(
@@ -3248,6 +3271,7 @@ def test_real_megatron_pp2_rerun_reuses_logical_training_ids(tmp_path):
                 "--hidden-dropout",
                 "0",
             ],
+            None,
             id="local_cuda_graph",
         ),
         pytest.param(
@@ -3277,7 +3301,97 @@ def test_real_megatron_pp2_rerun_reuses_logical_training_ids(tmp_path):
                 "--hidden-dropout",
                 "0",
             ],
+            None,
             id="full_iteration_cuda_graph",
+        ),
+        pytest.param(
+            "pp2_1f1b_full_recompute",
+            2,
+            ["--moe-token-dispatcher-type", "allgather"],
+            [
+                "--recompute-granularity",
+                "full",
+                "--recompute-method",
+                "uniform",
+                "--recompute-num-layers",
+                "1",
+                "--attention-dropout",
+                "0",
+                "--hidden-dropout",
+                "0",
+            ],
+            {"nproc": 2, "pp": 2, "micro_batch_size": 1, "global_batch_size": 4},
+            id="pp2_1f1b_eager",
+        ),
+        pytest.param(
+            "pp2_interleaved_full_recompute",
+            2,
+            ["--moe-token-dispatcher-type", "allgather"],
+            [
+                "--num-layers-per-virtual-pipeline-stage",
+                "1",
+                "--recompute-granularity",
+                "full",
+                "--recompute-method",
+                "uniform",
+                "--recompute-num-layers",
+                "1",
+                "--attention-dropout",
+                "0",
+                "--hidden-dropout",
+                "0",
+            ],
+            {"nproc": 2, "pp": 2, "micro_batch_size": 1, "global_batch_size": 4, "num_layers": 4},
+            id="pp2_interleaved_eager",
+        ),
+        pytest.param(
+            "no_pipelining_full_recompute",
+            2,
+            ["--moe-token-dispatcher-type", "allgather"],
+            [
+                "--recompute-granularity",
+                "full",
+                "--recompute-method",
+                "uniform",
+                "--recompute-num-layers",
+                "1",
+                "--attention-dropout",
+                "0",
+                "--hidden-dropout",
+                "0",
+            ],
+            {"nproc": 1, "pp": 1, "micro_batch_size": 2, "global_batch_size": 4},
+            id="no_pipelining_eager",
+        ),
+        pytest.param(
+            "pp2_full_iteration_graph_full_recompute",
+            3,
+            [
+                "--moe-token-dispatcher-type",
+                "alltoall",
+                "--moe-expert-capacity-factor",
+                "1.0",
+                "--moe-pad-expert-input-to-capacity",
+            ],
+            [
+                "--cuda-graph-impl",
+                "local",
+                "--cuda-graph-scope",
+                "full_iteration",
+                "--no-check-for-nan-in-loss-and-grad",
+                "--recompute-granularity",
+                "full",
+                "--recompute-method",
+                "uniform",
+                "--recompute-num-layers",
+                "1",
+                "--attention-dropout",
+                "0",
+                "--hidden-dropout",
+                "0",
+            ],
+            {"nproc": 2, "pp": 2, "micro_batch_size": 1, "global_batch_size": 4},
+            id="pp2_full_iteration_cuda_graph",
         ),
     ],
 )
@@ -3287,20 +3401,29 @@ def test_real_megatron_retained_recompute_invocation_identity(
     train_iters,
     moe_args,
     execution_args,
+    layout,
 ):
-    """Retained recompute rows remain semantic-forward and uniquely indexed."""
+    """Retained recompute rows remain semantic-forward and uniquely indexed.
 
-    if _available_cuda_devices() < 1:
-        pytest.skip("retained-recompute E2E requires one CUDA device")
+    With ``layout`` set, the run uses data whose samples have different valid
+    counts, so a recompute reading another microbatch's metadata changes the
+    recomputed rows.
+    """
+
+    layout = layout or {}
+    nproc = layout.get("nproc", 1)
+    if _available_cuda_devices() < nproc:
+        pytest.skip(f"retained-recompute E2E requires {nproc} CUDA device(s)")
 
     client = _clickhouse_client_or_skip()
     database = os.environ.get("DMX_DB_DATABASE", "default")
     table = f"dmi_megatron_recompute_{case_name}_{uuid.uuid4().hex}"
     model_id = f"megatron-recompute-{case_name}-{uuid.uuid4().hex}"
     log_path = tmp_path / f"megatron_recompute_{case_name}.log"
-    micro_batch_size = 2
-    global_batch_size = 2
-    num_moe_layers = 2
+    micro_batch_size = layout.get("micro_batch_size", 2)
+    global_batch_size = layout.get("global_batch_size", 2)
+    num_moe_layers = layout.get("num_layers", 2)
+    num_microbatches = global_batch_size // micro_batch_size
     expected_primary_rows = train_iters * global_batch_size * num_moe_layers
     expected_all_invocation_rows = 2 * expected_primary_rows
 
@@ -3321,6 +3444,8 @@ def test_real_megatron_retained_recompute_invocation_identity(
         eval_iters=0,
         micro_batch_size=micro_batch_size,
         global_batch_size=global_batch_size,
+        nproc_per_node=nproc,
+        pp_size=layout.get("pp", 1),
         database=database,
         table=table,
         extra_args=[
@@ -3332,6 +3457,12 @@ def test_real_megatron_retained_recompute_invocation_identity(
         ],
     )
     cmd += moe_args
+    if layout:
+        cmd[cmd.index("--num-layers") + 1] = str(num_moe_layers)
+        data_prefix = tmp_path / "varying_valid_counts"
+        _build_varying_valid_count_indexed_gpt_dataset(data_prefix, seq_length=16)
+        cmd.remove("--mock-data")
+        cmd += ["--data-path", str(data_prefix), "--split", "100,0,0"]
 
     try:
         _run_megatron_cmd(cmd, env=env, log_path=log_path)
@@ -3376,6 +3507,14 @@ def test_real_megatron_retained_recompute_invocation_identity(
         assert {key[13] for key, _value in raw_rows} == {0, 1}
         assert {key[14] for key, _value in raw_rows} == {0}
         assert {key[13] for key, _value in primary_rows} == {0}
+        if layout:
+            # Every sample of a global batch has its own valid count.
+            valid_counts: dict[tuple[object, ...], list[int]] = {}
+            for key, _value in primary_rows:
+                valid_counts.setdefault((key[4], key[8]), []).append(int(key[11]) - int(key[10]))
+            assert len(valid_counts) == train_iters * num_moe_layers
+            for counts in valid_counts.values():
+                assert len(set(counts)) == global_batch_size
 
         emissions: dict[tuple[object, ...], dict[int, dict[int, torch.Tensor]]] = {}
         for key, value in raw_rows:
@@ -3385,27 +3524,24 @@ def test_real_megatron_retained_recompute_invocation_identity(
                 key[6],
                 key[8],
                 key[9],
-                key[10],
-                key[11],
                 key[12],
             )
             by_invocation = emissions.setdefault(producer_key, {})
             by_sample = by_invocation.setdefault(int(key[13]), {})
             assert int(key[7]) not in by_sample
-            by_sample[int(key[7])] = value
+            by_sample[int(key[7])] = ((int(key[10]), int(key[11])), value)
 
-        assert len(emissions) == train_iters * num_moe_layers
+        assert len(emissions) == train_iters * num_moe_layers * num_microbatches
+        samples = set(range(micro_batch_size))
         for by_invocation in emissions.values():
             assert set(by_invocation) == {0, 1}
-            assert set(by_invocation[0]) == {0, 1}
-            assert set(by_invocation[1]) == {0, 1}
-            for sample_index in (0, 1):
-                torch.testing.assert_close(
-                    by_invocation[0][sample_index],
-                    by_invocation[1][sample_index],
-                    rtol=0,
-                    atol=0,
-                )
+            assert set(by_invocation[0]) == samples
+            assert set(by_invocation[1]) == samples
+            for sample_index in samples:
+                forward_range, forward_value = by_invocation[0][sample_index]
+                recompute_range, recompute_value = by_invocation[1][sample_index]
+                assert recompute_range == forward_range
+                torch.testing.assert_close(forward_value, recompute_value, rtol=0, atol=0)
     finally:
         client.execute(f"DROP TABLE IF EXISTS `{database}`.`{table}`")
         client.execute(f"DROP TABLE IF EXISTS `{database}`.`{table}_scalar_float`")
