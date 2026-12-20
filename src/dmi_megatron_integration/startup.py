@@ -1016,6 +1016,48 @@ def _resolve_dataset_provenance_modes(
     return modes
 
 
+def input_token_ids_by_sample(input_ids: torch.Tensor) -> torch.Tensor:
+    """Return ``[B, S]`` input token IDs as contiguous int32 ``[S, B]``."""
+
+    if input_ids.dim() != 2:
+        raise ValueError(f"Expected input token IDs [B, S], got {tuple(input_ids.shape)}")
+    return input_ids.detach().t().to(torch.int32).contiguous()
+
+
+def _install_input_token_ids_hook(model: Any) -> None:
+    """Record each sample's valid input token IDs on the first pipeline stage."""
+    roots = model if isinstance(model, list) else [model]
+    for root in roots:
+        if not bool(getattr(root, "pre_process", False)):
+            continue
+        existing = getattr(root, "dmi_input_token_ids", None)
+        if existing is not None:
+            if not isinstance(existing, HookPointV1):
+                raise TypeError("model.dmi_input_token_ids exists but is not HookPointV1")
+            continue
+        root.dmi_input_token_ids = _make_hook(
+            MegatronHookSpec(
+                name="input_token_ids",
+                layer_no=-1,
+                outputs=[
+                    MegatronOutputSpec(
+                        name="input_token_ids",
+                        input_shape=[DimSpec.SEQ, DimSpec.BATCH],
+                        output_shape=[DimSpec.ACTUAL_TOKEN_PACKED],
+                        dtype=torch.int32,
+                        transport_type=TransportType.SEQ_PREFIX_PACK,
+                    )
+                ],
+                preprocess=input_token_ids_by_sample,
+                # Token IDs are identical on every TP rank; TP rank 0 records them.
+                shard_policy=ShardPolicy.REPLICATED,
+                layer_placement=HookLayerPlacement.NO_LAYER_FIRST_PP,
+                enabled_by=frozenset({"token-ids"}),
+            ),
+            hook_phase=HookPhase.FWD,
+        )
+
+
 def _install_token_loss_hook(model: Any) -> None:
     """Record the existing [B, S] cross-entropy output without reducing it."""
     roots = model if isinstance(model, list) else [model]
@@ -2609,6 +2651,12 @@ def setup_megatron_dmi(
         raise NotImplementedError(
             "DMI token-loss materialization currently requires context parallel size 1"
         )
+    if "token-ids" in selected_hooks and int(
+        getattr(args, "context_parallel_size", 1)
+    ) != 1:
+        raise NotImplementedError(
+            "DMI token-ids capture currently requires context parallel size 1"
+        )
     weight_selections = {"router-weights", "q-weights", "k-weights"} & selected_hooks
     if weight_selections:
         weight_names = ",".join(sorted(weight_selections))
@@ -2636,7 +2684,7 @@ def setup_megatron_dmi(
         "moe-packed-weighted-output",
     } & selected_hooks:
         dims[DimSpec.HIDDEN] = _hidden_size(model_config)
-    if {"router-logits", "router-topk", "router-topk-expert-ids", "router-topk-weights", "hidden-states", "moe-input", "resid_final"} & selected_hooks:
+    if {"router-logits", "router-topk", "router-topk-expert-ids", "router-topk-weights", "hidden-states", "moe-input", "resid_final", "token-ids"} & selected_hooks:
         dims[DimSpec.SEQ] = _seq_length(args)
     if selected_vocab_hooks:
         dims[DimSpec.SEQ] = _seq_length(args)
@@ -2721,6 +2769,8 @@ def setup_megatron_dmi(
             )
         if "token-loss" in selected_hooks:
             _install_token_loss_hook(unwrapped)
+        if "token-ids" in selected_hooks:
+            _install_input_token_ids_hook(unwrapped)
         if "hidden-states" in selected_hooks:
             _install_hidden_state_hooks(unwrapped, capture_layers=capture_layers)
         resid_final_hook_count = 0

@@ -27,7 +27,7 @@ HOOK_SELECTION_NAMES = frozenset({
     "router-topk", "router-topk-expert-ids", "router-topk-weights",
     "hidden-states", "resid_final", "moe-input", "moe-inverse-map",
     "moe-packed-weighted-output", "vocab-logits", "vocab-logits-topk",
-    "loss-summary", "token-loss", "grad-norm", "q-weights", "k-weights",
+    "loss-summary", "token-loss", "token-ids", "grad-norm", "q-weights", "k-weights",
     "router-weights", "moe-tp-complete-output",
 })
 

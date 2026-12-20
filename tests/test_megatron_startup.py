@@ -46,6 +46,7 @@ from dmi_megatron_integration.startup import (
     _megatron_hook_spec,
     _install_loss_summary_hook,
     _install_token_loss_hook,
+    _install_input_token_ids_hook,
     _install_moe_inverse_map_hooks,
     _install_hidden_state_hooks,
     _install_resid_final_hooks,
@@ -308,8 +309,9 @@ class TinyUserSequenceHookModel(nn.Module):
 
 
 class TinyGPTModel(nn.Module):
-    def __init__(self, *, post_process: bool = True, parallel_output: bool = True):
+    def __init__(self, *, post_process: bool = True, parallel_output: bool = True, pre_process: bool = True):
         super().__init__()
+        self.pre_process = bool(pre_process)
         self.post_process = bool(post_process)
         self.parallel_output = bool(parallel_output)
         self.dmi_vocab_logits = None
@@ -3115,3 +3117,62 @@ def test_direct_packed_metadata_rejects_eval_replay_of_training_graphs(
         assert FakeAdaptor.instances[-1].eager_direct_packed_metadata is True
     finally:
         handle.close()
+
+
+def test_input_token_ids_hook_records_each_dp_replica_once_on_first_pp_stage():
+    from dmi_megatron_integration.hooks.selection import HOOK_SELECTION_NAMES
+    from dmi_megatron_integration.signals.capture import OBSERVATION_HOOKS
+    assert "token-ids" in HOOK_SELECTION_NAMES
+    assert OBSERVATION_HOOKS["input_token_ids"] == "token-ids"
+    model = TinyGPTModel()
+    _install_input_token_ids_hook(model)
+    hook = model.dmi_input_token_ids
+    _install_input_token_ids_hook(model)
+    assert model.dmi_input_token_ids is hook
+    later_stage = TinyGPTModel(pre_process=False)
+    _install_input_token_ids_hook(later_stage)
+    assert not hasattr(later_stage, "dmi_input_token_ids")
+    policy = _megatron_hook_spec(hook)
+    assert hook.suppress_recompute is True
+    assert policy.enabled_by == frozenset({"token-ids"})
+    output = policy.outputs[0]
+    assert output.name == "input_token_ids"
+    assert output.input_shape == (DimSpec.SEQ, DimSpec.BATCH)
+    assert output.output_shape == (DimSpec.ACTUAL_TOKEN_PACKED,)
+    assert output.dtype is torch.int32
+    assert output.transport_type is TransportType.SEQ_PREFIX_PACK
+    assert policy.shard_policy is ShardPolicy.REPLICATED
+    assert policy.layer_placement is HookLayerPlacement.NO_LAYER_FIRST_PP
+    tokens = torch.arange(6, dtype=torch.int64).reshape(2, 3)
+    packed = policy.preprocess(tokens)
+    assert packed.dtype is torch.int32 and packed.is_contiguous()
+    assert torch.equal(packed, tokens.t().to(torch.int32))
+    emitted = []
+    for pp_rank in range(2):
+        for dp_rank in range(2):
+            for tp_rank in range(2):
+                rank = MegatronRankContext(
+                    global_rank=(pp_rank * 2 + dp_rank) * 2 + tp_rank,
+                    tp_rank=tp_rank, tp_world_size=2, pp_rank=pp_rank, pp_world_size=2,
+                    dp_rank=dp_rank, dp_world_size=2, cp_rank=0, cp_world_size=1,
+                    ep_rank=0, ep_world_size=1, vp_rank=None, num_layers=2,
+                )
+                if _active_hooks_for_rank([MegatronHookBinding(hook)], rank):
+                    emitted.append((pp_rank, dp_rank, tp_rank))
+    assert emitted == [(0, 0, 0), (0, 1, 0)]
+
+
+def test_input_token_ids_requires_context_parallel_size_one():
+    with pytest.raises(NotImplementedError, match="token-ids"):
+        setup_megatron_dmi(
+            [TinyGPTModel()],
+            args=SimpleNamespace(global_batch_size=4, micro_batch_size=2, seq_length=16, context_parallel_size=2),
+            model_config=SimpleNamespace(),
+            explicit_config=MegatronDMIConfig(
+                enabled=True, hook_selection="token-ids", model_id="run",
+                dataset_provenance_mode=CONSTANT_PROVENANCE,
+            ),
+            parallel_state_module=FakeParallelState(), dist_module=FakeDist(initialized=False),
+            unwrap_fn=lambda x: x, engine_factory=_fake_engine_factory,
+            adaptor_cls=FakeAdaptor, device="cpu",
+        )

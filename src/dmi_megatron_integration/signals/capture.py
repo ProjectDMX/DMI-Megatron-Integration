@@ -38,6 +38,7 @@ OBSERVATION_HOOKS = {
     'vocab_logits_topk_values': 'vocab-logits-topk',
     'vocab_logits_topk_indices': 'vocab-logits-topk',
     'lm_per_token_loss': 'token-loss',
+    'input_token_ids': 'token-ids',
     'lm_per_sample_loss': 'loss-summary',
     'lm_per_sample_loss_token_count': 'loss-summary',
     'grad_norm': 'grad-norm',

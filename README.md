@@ -77,6 +77,16 @@ The hook emits on TP rank 0 of the last PP stage for every DP replica, including
 folded EP layouts. It currently supports dense batches with CP=1. The raw loss
 tensor keeps Megatron's output dtype; the hook performs no cast.
 
+## Input token-ID hook
+
+Select `--dmi-hook-selection token-ids` with DMI enabled. The hook records
+`input_token_ids`: each sample's valid input token IDs (int32), taken from the
+model input on the first pipeline stage before the embedding. One record per
+sample is written by TP rank 0 for every DP replica; its token range is
+`[0, valid_count)`, the same tokens as the sample's `hook_resid_final` records.
+It requires CP=1. Signal transforms use it to exclude token IDs, such as the
+end-of-document token, from token sampling.
+
 ## Parameter-weight hooks
 
 Select `--dmi-hook-selection q-weights,k-weights,router-weights` (each is
