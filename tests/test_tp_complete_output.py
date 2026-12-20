@@ -51,16 +51,32 @@ def materialize(output):
     return torch.cat([output.tensor[s:e] for s, e in zip(starts, ends)])
 
 
+CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires a CUDA device')
+
+
+def native_ranges_op():
+    from dmi.transport import native
+    native._load_extension()  # registers torch.ops.ring
+    return torch.ops.ring.mask_shard_segment_ranges
+
+
 @pytest.mark.parametrize('etp', [2, 4])
 @pytest.mark.parametrize('sampling', [None, TokenSampling(8, 1), TokenSampling(8, 3, 7), TokenSampling(8, 8)])
-@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
-    not torch.cuda.is_available(), reason='requires a CUDA device'))])
-def test_fixed_capture_reconstructs_routes_across_sources_and_changing_routing(etp, sampling, device):
+@pytest.mark.parametrize('device,path', [('cpu', 'torch'), pytest.param('cuda', 'torch', marks=CUDA),
+                                         pytest.param('cuda', 'native', marks=CUDA)])
+def test_fixed_capture_reconstructs_routes_across_sources_and_changing_routing(etp, sampling, device, path):
     # Separate capture instances for each DP/ETP source; local selection does not
     # drop whole ranks. Every source emits exactly the declared number of rows.
+    native_calls = []
+    if path == 'native':
+        op = native_ranges_op()
     for dp in range(2):
         for rank in range(etp):
             capture = TPCompleteCapture(16, 2, 6, 3, torch.float32, sampling)
+            if path == 'torch':
+                capture._native_ranges = None
+            else:
+                capture._native_ranges = lambda *args: (native_calls.append(1), op(*args))
             ctx = NS(global_batch_id=1, microbatch_id=0, attempt_id=0)
             capture.hook = NS(_hook_runtime=NS(adaptor=NS(current_context=ctx)))
             for batch, micro, attempt, skew in [(1, 0, 0, False), (1, 1, 0, True),
@@ -82,8 +98,49 @@ def test_fixed_capture_reconstructs_routes_across_sources_and_changing_routing(e
                     [[(100*dp + 10*rank + batch)*1000 + t*10+e, t, e] for e,t in wanted], dtype=torch.float32))
                 assert outputs[0].tensor is values  # direct packing, no payload gather/copy
                 assert outputs[1].tensor is inverse
-            if device == 'cuda' and sampling:
+            if device == 'cuda' and sampling and path == 'torch':
                 assert capture._segment_ranges.graph is not None
+    if sampling is not None:
+        assert bool(native_calls) == (path == 'native')
+
+
+@CUDA
+@pytest.mark.parametrize('tokens,experts,sampling', [
+    (32, 6, TokenSampling(16, 9)),
+    (4, 1025, TokenSampling(2, 1)),
+], ids=['nine_selected_shards', '1025_experts'])
+def test_capture_beyond_native_op_limits_uses_torch_ranges(tokens, experts, sampling):
+    native_ranges_op()
+    capture = TPCompleteCapture(tokens, 2, experts, 3, torch.float32, sampling)
+    ctx = NS(global_batch_id=3, microbatch_id=0, attempt_id=0)
+    capture.hook = NS(_hook_runtime=NS(adaptor=NS(current_context=ctx)))
+    routing, inverse, values, pairs = routes(tokens, experts, 2, 5)
+    outputs = capture(values.cuda(), routing.cuda(), inverse.cuda())
+    packed, token_ids, counts = (materialize(output).cpu() for output in outputs)
+    selected = set(sampling.select(3))
+    wanted = [(e, t) for e, t in pairs if t // (tokens // sampling.shards) in selected]
+    expert_ids = torch.repeat_interleave(torch.arange(experts), counts)
+    assert list(zip(expert_ids.tolist(), token_ids.tolist())) == wanted
+    torch.testing.assert_close(packed, torch.tensor(
+        [[5000 + t*10 + e, t, e] for e, t in wanted], dtype=torch.float32))
+
+
+@CUDA
+def test_copied_native_limits_match_the_core_op():
+    from dmi_megatron_integration.hooks import tp_complete_output as module
+    op = native_ranges_op()
+
+    def call(experts, count):
+        shards = max(count, 1)
+        mask = torch.zeros(shards * 2, experts, dtype=torch.bool, device='cuda')
+        out = [torch.empty(experts * count, dtype=torch.int64, device='cuda') for _ in range(2)]
+        op(mask, list(range(count)), shards, *out, torch.empty(experts, dtype=torch.int64, device='cuda'))
+
+    call(module.NATIVE_MAX_EXPERTS, module.NATIVE_MAX_SELECTED_SHARDS)
+    with pytest.raises(ValueError, match='cols <= 1024'):
+        call(module.NATIVE_MAX_EXPERTS + 1, 1)
+    with pytest.raises(RuntimeError, match='1..8 selected shards'):
+        call(4, module.NATIVE_MAX_SELECTED_SHARDS + 1)
 
 
 @pytest.mark.parametrize('etp', [2, 4])

@@ -21,6 +21,13 @@ TOKEN_INDICES = NAME + "_token_indices"
 EXPERT_COUNTS = NAME + "_expert_counts"
 
 
+# Limits of the core op torch.ops.ring.mask_shard_segment_ranges
+# (MAX_SHARD_SELECTION in native/csrc/ring/mask_shard_ranges.h and the column
+# check in launch_mask_shard_segment_ranges); larger captures use the torch path.
+NATIVE_MAX_SELECTED_SHARDS = 8
+NATIVE_MAX_EXPERTS = 1024
+
+
 @dataclass(frozen=True)
 class TokenSampling:
     shards: int = 8
@@ -128,7 +135,12 @@ class TPCompleteCapture:
         # each with topk routes. The distribution among experts may change, but
         # total selected rows and reservation bytes cannot change.
         if self._native_ranges is False:
-            self._native_ranges = getattr(getattr(torch.ops, "ring", None), "mask_shard_segment_ranges", None)
+            within_limits = (policy.count <= NATIVE_MAX_SELECTED_SHARDS
+                             and self.experts <= NATIVE_MAX_EXPERTS)
+            self._native_ranges = (
+                getattr(getattr(torch.ops, "ring", None), "mask_shard_segment_ranges", None)
+                if within_limits else None
+            )
         if self._native_ranges is not None and values.is_cuda:
             if self.starts is None:
                 self.starts = torch.empty(self.experts * policy.count, dtype=torch.int64, device=values.device)
