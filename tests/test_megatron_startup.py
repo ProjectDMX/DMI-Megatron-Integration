@@ -1185,11 +1185,12 @@ def test_setup_writes_frozen_ep_topology_manifest(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "pp,windows,batch_p2p_sync",
-    [(1, False, False), (1, True, False), (2, False, False), (2, True, False), (2, True, True)],
+    "pp,windows,batch_p2p_sync,vpp",
+    [(1, False, False, None), (1, True, False, None), (2, False, False, None),
+     (2, True, False, None), (2, True, True, None), (2, True, False, 2), (2, False, False, 2)],
 )
 def test_setup_enabled_builds_runtime_and_attaches_model(
-    pp, windows, batch_p2p_sync, capsys
+    pp, windows, batch_p2p_sync, vpp, capsys
 ):
     model = [TinyModel()]
     runtime_contexts = []
@@ -1214,7 +1215,8 @@ def test_setup_enabled_builds_runtime_and_attaches_model(
         dataset_provenance_mode=CONSTANT_PROVENANCE,
         recurring_d2h_windows_enabled=windows,
     )
-    args = SimpleNamespace(global_batch_size=8, micro_batch_size=2, pipeline_model_parallel_size=pp)
+    args = SimpleNamespace(global_batch_size=8, micro_batch_size=2, pipeline_model_parallel_size=pp,
+                           virtual_pipeline_model_parallel_size=vpp)
     factory_configs = []
     messages = []
 
@@ -1240,20 +1242,31 @@ def test_setup_enabled_builds_runtime_and_attaches_model(
     )
 
     assert handle is not None
-    effective_windows = windows and pp > 1 and not batch_p2p_sync
+    effective_windows = windows and pp > 1 and vpp is None and not batch_p2p_sync
     assert cfg.recurring_d2h_windows_enabled is windows
     assert handle.config.recurring_d2h_windows_enabled is effective_windows
     assert factory_configs[0].recurring_d2h_windows_enabled is effective_windows
     assert handle.schedule_runtime._d2h_windows_enabled is effective_windows
     assert not handle.schedule_runtime.d2h_windows_active  # Lazy definition.
-    expected_warnings = (
-        [
+    if not windows:
+        expected_warnings = []
+    elif pp == 1:
+        expected_warnings = [
+            "[DMI] WARNING: recurring D2H windows require PP > 1; "
+            "disabling recurring D2H windows"
+        ]
+    elif vpp is not None:
+        expected_warnings = [
+            "[DMI] WARNING: recurring D2H windows support only non-interleaved 1F1B; "
+            "disabling recurring D2H windows for interleaved/VPP"
+        ]
+    elif batch_p2p_sync:
+        expected_warnings = [
             "[DMI] WARNING: recurring D2H windows require Megatron "
             "batch_p2p_sync=False; disabling recurring D2H windows"
         ]
-        if windows and pp > 1 and batch_p2p_sync
-        else []
-    )
+    else:
+        expected_warnings = []
     assert messages == []
     assert capsys.readouterr().err.splitlines() == expected_warnings
     assert handle.model_id == "run"

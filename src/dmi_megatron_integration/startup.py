@@ -2408,13 +2408,6 @@ def setup_megatron_dmi(
         raise ValueError("DMI window fallback entry threshold must be nonnegative")
     if cfg.layer_stride < 1:
         raise ValueError("--dmi-layer-stride must be a positive integer")
-    cfg = replace(
-        cfg,
-        recurring_d2h_windows_enabled=(
-            cfg.recurring_d2h_windows_enabled
-            and int(getattr(args, "pipeline_model_parallel_size", 1)) > 1
-        ),
-    )
     if int(cfg.flush_every_n_train_iters) < 0:
         raise ValueError("DMI iteration flush interval must be nonnegative")
 
@@ -2432,16 +2425,27 @@ def setup_megatron_dmi(
     )
     dist_for_rank = torch.distributed if dist_module is None else dist_module
     rank = int(dist_for_rank.get_rank()) if _dist_ready(dist_for_rank) else 0
-    if cfg.recurring_d2h_windows_enabled and bool(
-        getattr(model_config, "batch_p2p_sync", False)
-    ):
-        message = (
-            "[DMI] WARNING: recurring D2H windows require Megatron "
-            "batch_p2p_sync=False; disabling recurring D2H windows"
-        )
-        if rank == 0:
-            _print_warning(message)
-        cfg = replace(cfg, recurring_d2h_windows_enabled=False)
+    if cfg.recurring_d2h_windows_enabled:
+        # Windows act on non-interleaved 1F1B pipeline P2P with PP > 1 and
+        # batch_p2p_sync=False; any other opt-in is turned off with a warning.
+        if int(getattr(args, "pipeline_model_parallel_size", 1)) <= 1:
+            message = "recurring D2H windows require PP > 1; disabling recurring D2H windows"
+        elif getattr(args, "virtual_pipeline_model_parallel_size", None) is not None:
+            message = (
+                "recurring D2H windows support only non-interleaved 1F1B; "
+                "disabling recurring D2H windows for interleaved/VPP"
+            )
+        elif bool(getattr(model_config, "batch_p2p_sync", False)):
+            message = (
+                "recurring D2H windows require Megatron "
+                "batch_p2p_sync=False; disabling recurring D2H windows"
+            )
+        else:
+            message = None
+        if message is not None:
+            if rank == 0:
+                _print_warning("[DMI] WARNING: " + message)
+            cfg = replace(cfg, recurring_d2h_windows_enabled=False)
 
     model_id = resolve_model_id(cfg, dist_module=dist_module, environ=environ, printer=printer)
     dp_world = _data_parallel_world_size(args, parallel_state_module)

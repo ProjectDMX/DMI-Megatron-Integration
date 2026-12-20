@@ -105,7 +105,6 @@ class MegatronScheduleRuntime:
         self._d2h_restart_pattern = False
         self._d2h_capture_entry_first_forward_open = False
         self._d2h_window_definition_rejected = False
-        self._d2h_window_unsupported_warned = False
         self._attempt_statuses: dict[int, int] = {}
         self._flush_every_n_train_iters = 0
         self._iteration_flush_callback: Callable[[], None] | None = None
@@ -226,15 +225,6 @@ class MegatronScheduleRuntime:
             self._d2h_restart_pattern = True
         self._d2h_pending_signature = None
 
-    def warn_d2h_windows_unsupported(self) -> None:
-        if self._d2h_windows_enabled and not self._d2h_window_unsupported_warned:
-            print(
-                "[DMI] WARNING: recurring D2H windows are unsupported for "
-                "interleaved/VPP scheduling; using normal batched D2H.",
-                file=sys.stderr,
-                flush=True,
-            )
-            self._d2h_window_unsupported_warned = True
 
     def configure_iteration_flush(
         self,
@@ -1387,7 +1377,6 @@ def dmi_prepare_d2h_windows(forward_backward_func: Any, num_microbatches: int,
         return
     from megatron.core import parallel_state
     from megatron.core.pipeline_parallel.schedules import (
-        forward_backward_pipelining_with_interleaving,
         forward_backward_pipelining_without_interleaving,
     )
 
@@ -1395,9 +1384,6 @@ def dmi_prepare_d2h_windows(forward_backward_func: Any, num_microbatches: int,
     forward_backward_func = getattr(forward_backward_func, "forward_backward_func",
                                     forward_backward_func)
 
-    if forward_backward_func is forward_backward_pipelining_with_interleaving:
-        runtime.warn_d2h_windows_unsupported()
-        return
     if forward_backward_func is not forward_backward_pipelining_without_interleaving:
         return
     runtime.prepare_d2h_windows(

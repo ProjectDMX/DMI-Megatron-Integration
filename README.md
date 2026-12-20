@@ -86,13 +86,12 @@ new weight-capture run; old full-matrix captures use the legacy reader.
 ## Recurring D2H windows
 
 With DMI enabled, opt in with `--dmi-recurring-d2h-windows` (or
-`DMI_RECURRING_D2H_WINDOWS=true`). The default is off; PP=1 forces it off.
-This integration supports eager, non-interleaved 1F1B with the standard PP
-communicator. Interleaved/VPP runs warn once per process and use ordinary
-batching. Multi-module pipelines are rejected when windows are active.
-PP with full-iteration CUDA Graphs is not supported by this integration: the
-vendored Megatron benchmark skips it because pipeline communication fails
-during capture.
+`DMI_RECURRING_D2H_WINDOWS=true`). The default is off; PP=1 turns it off with
+a warning. This integration supports eager, non-interleaved 1F1B with the
+standard PP communicator and `--no-batch-p2p-sync`; without
+`--no-batch-p2p-sync` it is turned off with a warning. Interleaved/VPP turns it
+off at startup with a warning. Multi-module pipelines are rejected when windows
+are active.
 
 Each rank installs its pattern before the first training schedule call and
 redefines it when `(PP size, PP rank, microbatch count)` changes. A window opens
