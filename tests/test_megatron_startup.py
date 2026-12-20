@@ -1103,6 +1103,52 @@ def test_default_builder_wires_window_config(monkeypatch):
     assert windows.capacity_flush_count_reset_interval_periods == 9
 
 
+def test_negative_drain_poll_timeout_names_the_accepted_range(monkeypatch):
+    from dmi_megatron_integration import startup
+
+    monkeypatch.setattr(startup, "MonitoringEngine", lambda **kw: kw)
+    with pytest.raises(ValueError, match=r"must be non-negative \(0 keeps the DMI default\)"):
+        startup._build_engine(MegatronDMIConfig(drain_poll_timeout_us=-1), "test", None)
+
+
+@pytest.mark.parametrize("environ,expected", [
+    ({"DMI_D2H_WINDOW_DEBUG": "1"}, ["DMI_D2H_WINDOW_DEBUG"]),
+    ({"DMI_D2H_WINDOW_DEBUG": "1", "DMI_RECURRING_D2H_WINDOWS": "1"}, []),
+    ({}, []),
+])
+def test_window_options_without_the_opt_in_warn_once(environ, expected, capsys):
+    args = SimpleNamespace(global_batch_size=8, micro_batch_size=2, pipeline_model_parallel_size=2,
+                           dmi_d2h_window_fallback_entry_threshold=None)
+    if expected:
+        args.dmi_d2h_window_fallback_entry_threshold = 2
+        expected = ["--dmi-d2h-window-fallback-entry-threshold"] + expected
+    handle = setup_megatron_dmi(
+        [TinyModel()],
+        args=args,
+        model_config=SimpleNamespace(num_moe_experts=4, batch_p2p_sync=False),
+        environ={"DMI_ENABLE": "1", "DMI_MODEL_ID": "run",
+                 "DMI_DATASET_PROVENANCE_MODE": CONSTANT_PROVENANCE, **environ},
+        parallel_state_module=FakeParallelState(dp_world=2, vp_world=1, pp_world=2),
+        dist_module=FakeDist(initialized=False),
+        unwrap_fn=lambda x: x,
+        engine_factory=_fake_engine_factory,
+        adaptor_cls=FakeAdaptor,
+        device="cpu",
+        printer=lambda _message: None,
+    )
+    try:
+        lines = [line for line in capsys.readouterr().err.splitlines() if "window options" in line]
+        if expected:
+            assert lines == [
+                "[DMI] WARNING: recurring D2H window options are ignored because recurring "
+                "D2H windows are off: " + ", ".join(expected)
+            ]
+        else:
+            assert lines == []
+    finally:
+        handle.close()
+
+
 def test_resolve_model_id_generates_and_broadcasts():
     dist = FakeDist(rank=0)
     seen = []

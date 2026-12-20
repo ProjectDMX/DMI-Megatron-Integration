@@ -274,6 +274,24 @@ def _env_value(
     return cast(value) if cast is not None else value
 
 
+_WINDOW_TUNING_OPTIONS = (
+    "fallback_entry_threshold",
+    "minimum_record_probe_retry_interval_occurrences",
+    "timing_revalidation_retry_interval_occurrences",
+    "capacity_flush_fallback_threshold",
+    "capacity_flush_count_reset_interval_periods",
+    "debug",
+)
+
+
+def _explicit_window_options(args: Any, environ: Mapping[str, str]) -> list[str]:
+    """CLI options, then environment variables, set for recurring D2H windows."""
+    names = [f"dmi_d2h_window_{option}" for option in _WINDOW_TUNING_OPTIONS]
+    cli = ["--" + name.replace("_", "-") for name in names
+           if args is not None and getattr(args, name, None) is not None]
+    return cli + [name.upper() for name in names if name.upper() in environ]
+
+
 def resolve_megatron_dmi_config(
     args: Any | None = None,
     *,
@@ -2204,7 +2222,7 @@ def _build_engine(
     ring_cfg.drain_flush_entry_threshold = int(cfg.drain_flush_entry_threshold)
     ring_cfg.drain_flush_timeout_us = int(cfg.drain_flush_timeout_us)
     if int(cfg.drain_poll_timeout_us) < 0:
-        raise ValueError("DMI drain poll timeout must be positive")
+        raise ValueError("DMI drain poll timeout must be non-negative (0 keeps the DMI default)")
     if int(cfg.drain_poll_timeout_us) > 0:
         ring_cfg.drain_poll_timeout_us = int(cfg.drain_poll_timeout_us)
         print(f"DMI_EFFECTIVE_DRAIN_POLL_TIMEOUT_US={ring_cfg.drain_poll_timeout_us} rank={rank}",
@@ -2425,6 +2443,13 @@ def setup_megatron_dmi(
     )
     dist_for_rank = torch.distributed if dist_module is None else dist_module
     rank = int(dist_for_rank.get_rank()) if _dist_ready(dist_for_rank) else 0
+    if explicit_config is None and not cfg.recurring_d2h_windows_enabled:
+        ignored = _explicit_window_options(args, os.environ if environ is None else environ)
+        if ignored and rank == 0:
+            _print_warning(
+                "[DMI] WARNING: recurring D2H window options are ignored because "
+                "recurring D2H windows are off: " + ", ".join(ignored)
+            )
     if cfg.recurring_d2h_windows_enabled:
         # Windows act on non-interleaved 1F1B pipeline P2P with PP > 1 and
         # batch_p2p_sync=False; any other opt-in is turned off with a warning.

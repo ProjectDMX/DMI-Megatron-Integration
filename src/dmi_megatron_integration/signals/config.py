@@ -33,6 +33,10 @@ def parse_config(document, *, transform_resolver=resolve_transform):
         check_keys(trigger, ('event', 'phase', 'every_n_iterations', 'training_iteration_min'), 'trigger')
         if trigger.get('event') not in ('iteration_end', 'validation_end', 'phase_end', 'on_demand'):
             raise ValueError(f'{name}: invalid trigger event')
+        if 'phase' in trigger and trigger['phase'] not in ('train', 'valid', 'test'):
+            raise ValueError(f'{name}: invalid trigger phase')
+        if trigger['event'] == 'validation_end' and trigger.get('phase', 'valid') != 'valid':
+            raise ValueError(f'{name}: trigger phase conflicts with its event')
         for key in ('every_n_iterations', 'training_iteration_min'):
             if key in trigger and (type(trigger[key]) is not int or trigger[key] < (1 if key == 'every_n_iterations' else 0)):
                 raise ValueError(f'{name}: invalid {key}')

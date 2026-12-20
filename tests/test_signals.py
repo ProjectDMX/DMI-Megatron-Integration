@@ -561,3 +561,35 @@ def test_training_capture_planning_does_not_check_worker_reads():
     from dmi_megatron_integration.signals.capture import compile_capture_plan
     plan = compile_capture_plan(_weight_root({'event': 'validation_end'}, table='raw'), base_table='raw')
     assert 'q-weights' in plan['valid']
+
+
+@pytest.mark.parametrize('trigger,message', [
+    ({'event': 'iteration_end', 'phase': 'trian'}, 'invalid trigger phase'),
+    ({'event': 'iteration_end', 'phase': ['train']}, 'invalid trigger phase'),
+    ({'event': 'validation_end', 'phase': 'train'}, 'conflicts with its event'),
+])
+def test_config_rejects_trigger_phases_that_never_fire(trigger, message):
+    document = declaration()
+    document['trigger'] = trigger
+    with pytest.raises(ValueError, match=message):
+        parse_config({'signals': [document]})
+
+
+@pytest.mark.parametrize('trigger', [
+    {'event': 'iteration_end', 'phase': 'train'},
+    {'event': 'validation_end', 'phase': 'valid'},
+    {'event': 'validation_end'},
+])
+def test_config_accepts_valid_trigger_phases(trigger):
+    document = declaration()
+    document['trigger'] = trigger
+    parse_config({'signals': [document]})
+
+
+def test_config_rejects_unknown_scope_phase():
+    document = declaration()
+    document['inputs'][0]['scope'] = {'phase': 'trian'}
+    with pytest.raises(ValueError, match='scope.phase'):
+        parse_config({'signals': [document]})
+    document['inputs'][0]['scope'] = {'phase': 'valid'}
+    parse_config({'signals': [document]})

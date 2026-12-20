@@ -43,6 +43,8 @@ def validate_query(query):
     check_keys(scope, ('event', 'phase', 'layers', 'training_iteration'), 'scope')
     if 'event' in scope and scope['event'] != 'current':
         raise ValueError('scope.event must be current')
+    if 'phase' in scope and scope['phase'] not in ('train', 'valid', 'test'):
+        raise ValueError('scope.phase must be train, valid, or test')
     if 'training_iteration' in scope:
         check_keys(scope['training_iteration'], ('through', 'from'), 'training_iteration')
         for value in scope['training_iteration'].values():
