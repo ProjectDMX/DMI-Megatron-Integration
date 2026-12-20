@@ -1103,6 +1103,33 @@ def test_default_builder_wires_window_config(monkeypatch):
     assert windows.capacity_flush_count_reset_interval_periods == 9
 
 
+@pytest.mark.parametrize("knobs", [{}, {"producer_large_blocks": 8, "p2p_copy_threads": 4,
+                                     "p2p_copy_parallel_min_bytes": 1 << 20}])
+def test_default_builder_sets_record_pool_and_given_copy_knobs(monkeypatch, knobs):
+    from dmi_megatron_integration import startup
+
+    engines = []
+    monkeypatch.setattr(startup, "MonitoringEngine", lambda **kw: engines.append(kw) or kw)
+    startup._build_engine(MegatronDMIConfig(**knobs), "test", None)
+    ring = engines[0]["ring_config"]
+    assert ring.record_pool_cap_bytes == 2 * 1024 ** 3
+    # Unset knobs stay 0, so DMI reads its environment variables or defaults.
+    assert ring.producer_large_blocks == knobs.get("producer_large_blocks", 0)
+    assert ring.record_p2p_copy_threads == knobs.get("p2p_copy_threads", 0)
+    assert ring.record_p2p_copy_parallel_min_bytes == knobs.get("p2p_copy_parallel_min_bytes", 0)
+
+
+def test_copy_knobs_resolve_from_cli_only():
+    args = SimpleNamespace(dmi_producer_large_blocks=8, dmi_p2p_copy_threads=4,
+                           dmi_p2p_copy_parallel_min_bytes=1 << 20)
+    cfg = resolve_megatron_dmi_config(args, environ={})
+    assert (cfg.producer_large_blocks, cfg.p2p_copy_threads, cfg.p2p_copy_parallel_min_bytes) == (
+        8, 4, 1 << 20)
+    cfg = resolve_megatron_dmi_config(SimpleNamespace(), environ={"DMI_P2P_COPY_THREADS": "4"})
+    assert (cfg.producer_large_blocks, cfg.p2p_copy_threads, cfg.p2p_copy_parallel_min_bytes) == (
+        None, None, None)
+
+
 def test_negative_drain_poll_timeout_names_the_accepted_range(monkeypatch):
     from dmi_megatron_integration import startup
 

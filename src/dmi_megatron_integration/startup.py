@@ -116,6 +116,10 @@ class MegatronDMIConfig:
     drain_flush_timeout_us: int = 0
     # 0 keeps the native drain poll timeout (RingConfig default, 100 us).
     drain_poll_timeout_us: int = 0
+    # Producer and P2P copy knobs; None leaves the DMI environment/defaults.
+    producer_large_blocks: int | None = None
+    p2p_copy_threads: int | None = None
+    p2p_copy_parallel_min_bytes: int | None = None
     # Opt-in: eager non-train packed producers read source metadata directly.
     eager_direct_packed_metadata: bool = False
     flush_every_n_train_iters: int = 0
@@ -273,6 +277,9 @@ def _env_value(
         return default
     return cast(value) if cast is not None else value
 
+
+# Idle bytes the record payload pool retains between records.
+_RECORD_POOL_CAP_BYTES = 2 * 1024 ** 3
 
 _WINDOW_TUNING_OPTIONS = (
     "fallback_entry_threshold",
@@ -447,6 +454,9 @@ def resolve_megatron_dmi_config(
                 int,
             )
         ),
+        producer_large_blocks=getattr(args, "dmi_producer_large_blocks", None),
+        p2p_copy_threads=getattr(args, "dmi_p2p_copy_threads", None),
+        p2p_copy_parallel_min_bytes=getattr(args, "dmi_p2p_copy_parallel_min_bytes", None),
         drain_poll_timeout_us=int(
             _env_value(
                 args,
@@ -2227,6 +2237,14 @@ def _build_engine(
         ring_cfg.drain_poll_timeout_us = int(cfg.drain_poll_timeout_us)
         print(f"DMI_EFFECTIVE_DRAIN_POLL_TIMEOUT_US={ring_cfg.drain_poll_timeout_us} rank={rank}",
               flush=True)
+    ring_cfg.record_pool_cap_bytes = _RECORD_POOL_CAP_BYTES
+    # Unset (0) copy knobs fall back to DMI's environment variables, then defaults.
+    if cfg.producer_large_blocks is not None:
+        ring_cfg.producer_large_blocks = int(cfg.producer_large_blocks)
+    if cfg.p2p_copy_threads is not None:
+        ring_cfg.record_p2p_copy_threads = int(cfg.p2p_copy_threads)
+    if cfg.p2p_copy_parallel_min_bytes is not None:
+        ring_cfg.record_p2p_copy_parallel_min_bytes = int(cfg.p2p_copy_parallel_min_bytes)
     window_cfg = RecurringD2HWindowConfig()
     window_cfg.enabled = cfg.recurring_d2h_windows_enabled
     window_cfg.fallback_entry_threshold = cfg.d2h_window_fallback_entry_threshold
