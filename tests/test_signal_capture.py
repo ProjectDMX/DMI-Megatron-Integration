@@ -230,3 +230,14 @@ def test_previous_scope_plans_train_capture_only():
     plan = compile_capture_plan(document)
     assert plan == {'train': frozenset({'q-weights', 'k-weights'}), 'valid': frozenset(), 'test': frozenset()}
 
+
+def test_example_metric_configs_plan_their_capture():
+    from dmi_megatron_integration.signals.capture import load_capture_plan
+    root = Path(__file__).parents[1] / 'examples/signals'
+    quality = load_capture_plan(root / 'quality.yaml')
+    assert quality == {'train': frozenset(), 'test': frozenset(),
+                       'valid': frozenset({'router-logits', 'resid_final', 'token-ids'})}
+    health = load_capture_plan(root / 'health.yaml')
+    assert health['valid'] == health['test'] == frozenset()
+    assert health['train'] == frozenset({'q-weights', 'k-weights', 'router-topk-expert-ids', 'router-topk-weights',
+                                         'moe-inverse-map', 'moe-packed-weighted-output'})

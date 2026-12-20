@@ -96,6 +96,12 @@ Install this integration after DMI. If a compatible DMI package is not already i
 python -m pip install -e .
 ```
 
+The pathway metric transform also needs the optional `metrics` extra:
+
+```bash
+python -m pip install -e '.[metrics]'
+```
+
 ## Verify the installation
 
 Confirm that DMI, the integration, Megatron Core, PyTorch, and Transformer Engine import from the active environment:

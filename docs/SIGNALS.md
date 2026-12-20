@@ -105,6 +105,14 @@ See [`examples/signals/monitoring.yaml`](../examples/signals/monitoring.yaml) an
   records, the query uses iteration metadata to map phase-local batch IDs to
   training iterations. It includes advancing attempts only. Each producer has
   its own explicit input scopes; consumer filters are not inherited.
+- `scope.training_iteration: {previous: n}` reads the train rows of the `n`-th
+  earlier iteration of a train `iteration_end` root (its advancing attempt), for
+  example the previous weight snapshot. The initial/resume snapshot (attempt -1)
+  is not an attempt and is never returned. It cannot be combined with `from`,
+  `through` or `scope.event`, and fails under any other root event.
+- `params` is an optional mapping passed to the transform as keyword arguments
+  after the positional inputs. Without `params` the transform receives only its
+  inputs.
 - Return a tuple/list with **one row collection per `output` mapping**. A row is
   either a mapping with exactly the declared fields or a positional sequence in
   column order. A single-output transform returns `(rows,)`.
@@ -127,6 +135,67 @@ Optional `phase`, `every_n_iterations`, and inclusive `training_iteration_min`
 filter root events. The training iteration of a train `phase_end` is the last
 iteration of the segment. For training-only iteration monitoring, specify
 `phase: train`. `on_demand` is explicit and cannot launch as a root.
+
+## Metric transforms
+
+`dmi_megatron_integration.signals.metrics` provides numerical transforms over
+complete rows. They do no storage IO; YAML selects their inputs and `params`
+their settings. [`quality.yaml`](../examples/signals/quality.yaml) and
+[`health.yaml`](../examples/signals/health.yaml) are examples; capture them by
+passing the same file to training with `--dmi-signal-config` (see their header
+comments for the hooks they enable).
+
+| Transform | Root event | Inputs | Output per |
+| --- | --- | --- | --- |
+| `pathway_distance` | `validation_end` | merged `router_logits` | dataset group |
+| `lid_and_pr` | `validation_end` | merged `hook_resid_final`; raw `input_token_ids` | dataset group |
+| `qk_update_spectrum` | train `iteration_end` | merged Q/K weights, current and `previous: 1` | layer |
+| `expert_output_cka` | train `iteration_end` | `reconstruct_expert_outputs`; merged `router_topk_weights` | layer and expert pair |
+
+- **Groups.** `groups` maps a group name to a `dataset_id` list, or names a
+  YAML file with a `groups` mapping (relative paths resolve against the
+  worker's working directory). Validation `dataset_id`s follow the order of
+  the validation blend; with `--dmi-validation-dataset-map-dir`, read them from
+  `<run-id>.validation_dataset_id_map.json`. See
+  [`quality_groups.yaml`](../examples/signals/quality_groups.yaml).
+- **Pathway.** Per sample and layer, the token mean of the softmax over the raw
+  router logits; the smallest expert set whose cumulative probability reaches
+  `threshold` (default 0.7, ties by expert ID), IDs joined by `,` and layers by
+  `-`. The value is the mean character-level Levenshtein distance over all
+  sample pairs of a group, including pairs across its datasets. Requires the
+  `metrics` extra (`python -m pip install -e '.[metrics]'` in this repository).
+- **LiD and participation ratio.** Candidates are all valid tokens of a
+  dataset, minus positions whose ID equals `exclude_token_id` (this needs the
+  `token-ids` hook), ordered by sample identity and position. A one-dataset
+  group samples its own candidates: the PR sample is the first `pr_tokens`
+  (1,024) of `pr_draw` (3,000) draws, or of `pr_tokens` draws below `pr_draw`
+  candidates; the LiD sample has `lid_tokens` (10,000) draws, `lid_min_tokens`
+  (3,000) below that, and none (LiD NaN) below `lid_min_tokens`. A larger group
+  splits `lid_tokens` across its datasets by a multivariate hypergeometric draw
+  over their candidate counts, draws each share from that dataset's own LiD
+  sample (its PR sample when it has none), and takes `pr_tokens` of the pooled
+  tokens for PR. Seeds are the first 8 little-endian bytes of SHA-256 of
+  `"<seed_key>:dataset:<dataset_id>"` and `"<seed_key>:group:<name>"`, so the
+  same validation data gives the same positions in every pass. LiD is the mean
+  TwoNN estimate over `neighbors` (128) nearest neighbors, discarding the top
+  10% of ratios; `device` (default `cpu`) selects where it runs. PR is
+  `tr(G)^2 / ||G||_F^2` of the centered float64 Gram matrix.
+- **Q/K update spectrum.** Per head, with W from the previous snapshot and dW
+  the change to the current one, the singular values of
+  `dWq^T Wk + Wq^T dWk` from the compressed core `Ra Rb^T`
+  (`[dWq^T | Wq^T] = Qa Ra`, `[Wk^T | dWk^T] = Qb Rb`), float64. With
+  `p = s^2 / sum s^2` over `s > s_max * eps * hidden`, entropy `H` (nats) and
+  effective rank `e^H` are averaged over heads. Grouped-query attention pairs
+  Q head `h` with K group `h // (heads / groups)`; set `num_attention_heads`.
+  No previous snapshot (the first iteration after start or resume) gives no
+  row; an iteration without an update gives NaN.
+- **Expert-output CKA.** Expert outputs are divided by their routing weights,
+  then each expert pair is compared on the tokens routed to both: linear CKA
+  in Gram form, float64, empty (NULL) below three shared tokens.
+  `expert_pairs` limits the pairs; by default all pairs of each layer.
+
+Start the worker at any time during training with the same YAML; it processes
+stored events, including validation passes already written, and keeps polling.
 
 ## One-shot cache
 

@@ -1,0 +1,82 @@
+# An example of per-group quality metrics for every validation pass.
+# Pass --dmi-signal-config quality.yaml to training: it enables router-logits,
+# resid_final and token-ids in the valid phase. Run the worker from this
+# directory so quality_groups.yaml resolves. Set the table names to the run's
+# capture table. exclude_token_id is the tokenizer's end-of-document token.
+signals:
+  - name: valid_token_tensors
+    trigger: {event: on_demand}
+    inputs:
+      - from: {table: dmi_training_tensors}
+        where:
+          act_name: {in: [router_logits, hook_resid_final]}
+        scope: {event: current}
+    transform: builtin:merge_token_shards
+    output:
+      - signal: complete_valid_tensors
+        columns:
+          - {name: model_id, type: String}
+          - {name: phase, type: String}
+          - {name: global_batch_id, type: Int64}
+          - {name: attempt_id, type: Int32}
+          - {name: microbatch_id, type: Int32}
+          - {name: layer_no, type: Int32}
+          - {name: direction, type: String}
+          - {name: dp_rank, type: Int32}
+          - {name: dataset_id, type: Int32}
+          - {name: sample_index, type: Int32}
+          - {name: invocation_id, type: Int64}
+          - {name: act_name, type: String}
+          - {name: token_start, type: Int64}
+          - {name: token_end, type: Int64}
+          - {name: value, type: Tensor}
+
+  - name: pathway
+    trigger: {event: validation_end}
+    inputs:
+      - from: {signal: complete_valid_tensors}
+        where: {act_name: router_logits}
+    transform: dmi_megatron_integration.signals.metrics:pathway_distance
+    params: {groups: quality_groups.yaml, threshold: 0.7}
+    output:
+      - table: pathway_distance
+        columns:
+          - {name: model_id, type: String}
+          - {name: phase, type: String}
+          - {name: global_batch_id_start, type: Int64}
+          - {name: global_batch_id_end, type: Int64}
+          - {name: group, type: String}
+          - {name: pathway_distance, type: Nullable(Float64)}
+          - {name: rows, type: Int64}
+          - {name: pairs, type: Int64}
+
+  - name: lid_pr
+    trigger: {event: validation_end}
+    inputs:
+      - from: {signal: complete_valid_tensors}
+        where: {act_name: hook_resid_final}
+      - from: {table: dmi_training_tensors}
+        where: {act_name: input_token_ids}
+        scope: {event: current}
+    transform: dmi_megatron_integration.signals.metrics:lid_and_pr
+    params:
+      groups: quality_groups.yaml
+      seed_key: example
+      exclude_token_id: 50279
+      neighbors: 128
+      lid_tokens: 10000
+      lid_min_tokens: 3000
+      pr_tokens: 1024
+      pr_draw: 3000
+    output:
+      - table: lid_pr
+        columns:
+          - {name: model_id, type: String}
+          - {name: phase, type: String}
+          - {name: global_batch_id_start, type: Int64}
+          - {name: global_batch_id_end, type: Int64}
+          - {name: group, type: String}
+          - {name: lid, type: Float64}
+          - {name: participation_ratio, type: Float64}
+          - {name: lid_tokens, type: Int64}
+          - {name: pr_tokens, type: Int64}

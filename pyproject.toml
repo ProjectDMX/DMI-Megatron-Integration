@@ -27,6 +27,9 @@ dependencies = [
     "clickhouse-driver>=0.2.9",
 ]
 
+[project.optional-dependencies]
+metrics = ["rapidfuzz>=3.0"]
+
 [project.urls]
 Homepage = "https://github.com/ProjectDMX/DMI-Megatron-Integration"
 Repository = "https://github.com/ProjectDMX/DMI-Megatron-Integration"
