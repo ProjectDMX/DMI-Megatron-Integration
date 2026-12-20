@@ -280,8 +280,11 @@ copy of the tensors. Missing ranks/byte ranges and conflicting duplicates fail.
 
 Weight snapshots are captured **before** the optimizer update, after the final
 forward/backward attempt. Skipped updates still have a snapshot. Initial/resume
-snapshots use attempt ID -1, separate from training attempt snapshots. Capture
-uses physical model-weight shards for FSDP and assigned slices of replicas for
+snapshots use attempt ID -1, separate from training attempt snapshots.
+The initial/resume snapshot (`global_batch_id` = the loaded iteration, attempt -1)
+holds the same weights as the next iteration's snapshot, because each
+iteration's snapshot is taken before its update.
+Capture uses physical model-weight shards for FSDP and assigned slices of replicas for
 non-FSDP. Quantized weights are unsupported. The payload is packed UInt8 bytes;
 `capture_topology.weight_layout_json` records dtype, complete shape and rank
 fragment offsets. Use the merged output, not the raw bytes, for matrix analyses.

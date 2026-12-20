@@ -64,6 +64,9 @@ independently selectable). Capture runs once **before** the optimizer update,
 after the final forward/backward attempt, outside CUDA graphs. It records the
 weights used by that iteration even when the optimizer skips its update.
 Initial/resume snapshots have the separate attempt identity -1.
+The initial/resume snapshot (`global_batch_id` = the loaded iteration, attempt -1)
+holds the same weights as the next iteration's snapshot, because each
+iteration's snapshot is taken before its update.
 
 Each rank captures only assigned bytes: retained model-weight shards for FSDP,
 or disjoint slices among actual replicas for non-FSDP. No additional all-gather
