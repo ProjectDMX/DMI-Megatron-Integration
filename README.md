@@ -71,7 +71,7 @@ is performed. TP Q/K layout is preserved, including TP greater than KV head
 count and empty local K portions. Capture does not depend on microbatch count.
 Non-quantized Megatron FSDP and Torch FSDP2 storage mappings are implemented;
 upstream restrictions on distributed/graph combinations still apply. Gated
-attention and quantized FP8/FP4 weights remain unsupported.
+full attention is supported; quantized FP8/FP4 weights remain unsupported.
 
 The raw records contain packed byte fragments. Use the single on-demand
 `weight_matrices` Signal (`builtin:merge_weight_shards`) to obtain complete Q,
