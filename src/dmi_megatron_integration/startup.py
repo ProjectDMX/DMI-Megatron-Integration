@@ -36,6 +36,7 @@ from .adapter import (
 )
 from .hooks.selection import parse_hook_selection, resolve_phase_hook_selections, hook_enabled_in_phase, HOOK_SELECTION_NAMES
 from .hooks.source_sampling import EP_OUTPUT, ExpertSourceCapture, SourceSampling, read_source_sampling
+from .hooks import tp_complete_output
 from .hooks.megatron_loss_summary import (
     per_sample_loss_from_token_loss,
     per_segment_loss_from_token_loss,
@@ -86,6 +87,7 @@ class MegatronDMIConfig:
     valid_hook_selection: str | None = None
     test_hook_selection: str | None = None
     hook_config_path: str | None = None
+    signal_config_path: str | None = None
     layer_stride: int = 1
     layer_indices: tuple[int, ...] | None = None
     recompute_hook: str | None = None
@@ -281,6 +283,7 @@ def resolve_megatron_dmi_config(
     """Resolve DMI config with explicit > CLI > environment > default precedence."""
 
     environ = os.environ if environ is None else environ
+    signal_config_path = _env_value(args, "dmi_signal_config", environ, "DMI_SIGNAL_CONFIG", None)
     cli_enabled = getattr(args, "dmi_enable", None) if args is not None else None
     env_enabled = _env_bool(environ, "DMI_ENABLE")
     cli_windows = getattr(args, "dmi_recurring_d2h_windows", None)
@@ -289,12 +292,14 @@ def resolve_megatron_dmi_config(
         enabled=bool(cli_enabled if cli_enabled is not None else (env_enabled or False)),
         exact_resume=bool(getattr(args, "dmi_exact_resume", False)),
         hook_selection=str(
-            _env_value(args, "dmi_hook_selection", environ, "DMI_HOOK_SELECTION", "router-summary")
+            _env_value(args, "dmi_hook_selection", environ, "DMI_HOOK_SELECTION",
+                       "none" if signal_config_path else "router-summary")
         ),
         train_hook_selection=getattr(args, "dmi_train_hook_selection", None),
         valid_hook_selection=getattr(args, "dmi_valid_hook_selection", None),
         test_hook_selection=getattr(args, "dmi_test_hook_selection", None),
         hook_config_path=_env_value(args, "dmi_hook_config", environ, "DMI_HOOK_CONFIG", None),
+        signal_config_path=signal_config_path,
         layer_stride=int(getattr(args, "dmi_layer_stride", 1)),
         layer_indices=(tuple(args.dmi_layer_indices)
                        if getattr(args, "dmi_layer_indices", None) is not None else None),
@@ -463,7 +468,19 @@ def resolve_megatron_dmi_config(
             None,
         ),
     )
-    return explicit if explicit is not None else cfg
+    cfg = explicit if explicit is not None else cfg
+    if cfg.signal_config_path:
+        from .signals.capture import load_capture_plan, merge_capture_selections
+        plan = load_capture_plan(cfg.signal_config_path, base_table=cfg.clickhouse_table)
+        selections = merge_capture_selections(
+            plan, cfg.hook_selection, train=cfg.train_hook_selection,
+            valid=cfg.valid_hook_selection, test=cfg.test_hook_selection,
+        )
+        cfg = replace(cfg, enabled=True, hook_selection="none",
+                      train_hook_selection=selections['train'],
+                      valid_hook_selection=selections['valid'],
+                      test_hook_selection=selections['test'])
+    return cfg
 
 
 def _dist_ready(dist_module: Any) -> bool:
@@ -692,8 +709,12 @@ def _validate_hook_contract(hook: HookPointV1) -> None:
         if any(output.transport_type != TransportType.IDENTITY and not (
             output.transport_type is TransportType.SEGMENTED_PACK
             and output.segment_ranges_from_preprocess
-            and output.sizing_mode is OutputSizingMode.RUNTIME_SIZED
-            and output.eager_nbytes is not None
+            and ((output.sizing_mode is OutputSizingMode.RUNTIME_SIZED
+                  and output.eager_nbytes is not None)
+                 or (output.sizing_mode is OutputSizingMode.KNOWN_BEFORE_EXECUTION
+                     and output.output_shape
+                     and all(isinstance(dim, int) and dim > 0 for dim in output.output_shape)
+                     and all(isinstance(dim, int) and dim > 0 for dim in output.input_shape)))
         ) for output in spec.outputs):
             raise ValueError("PER_EXECUTION hooks initially require IDENTITY transport")
         if spec.binding_metadata_fields:
@@ -1883,7 +1904,7 @@ def _recompute_declarations(model: Any, dist: Any) -> set[tuple[str, tuple[str, 
     builtin_names = {
         "TransformerLayer": ("hidden-states",),
         "TopKRouter": ("router-summary", "router-logits", "router-entropy", "expert-counts"),
-        "MoELayer": ("moe-input", "moe-inverse-map", "moe-packed-weighted-output"),
+        "MoELayer": ("moe-input", "moe-inverse-map", "moe-packed-weighted-output", tp_complete_output.FLAG),
     }
     for root in _model_roots(model):
         for module in root.modules():
@@ -2333,6 +2354,7 @@ def _freeze_ep_topology_manifest(
     parallel_state: Any,
     dist_module: Any,
     source_sampling: SourceSampling | None = None,
+    tp_complete_metadata: dict | None = None,
 ) -> FrozenMegatronEPTopologyManifest:
     if not _dist_ready(dist_module):
         raise RuntimeError("DMI topology manifest requires initialized torch.distributed")
@@ -2344,9 +2366,12 @@ def _freeze_ep_topology_manifest(
         parallel_state=parallel_state,
         dist_module=dist_module,
     )
-    fragment = replace(fragment, hook_capture={EP_OUTPUT: {
+    hook_capture = {EP_OUTPUT: {
         "source_sampling": source_sampling.to_dict() if source_sampling else None,
-    }})
+    }}
+    if tp_complete_metadata is not None:
+        hook_capture[tp_complete_output.NAME] = tp_complete_metadata
+    fragment = replace(fragment, hook_capture=hook_capture)
     gathered: list[Any] = [None] * int(dist_module.get_world_size())
     dist_module.all_gather_object(gathered, fragment)
     if any(not isinstance(item, MegatronEPTopologyFragment) for item in gathered):
@@ -2463,8 +2488,18 @@ def setup_megatron_dmi(
                         * _parallel_world(parallel_state_module, "get_expert_tensor_parallel_world_size")
                         * getattr(source_sampling, "virtual_sources", 1))
         source_sampling.select(source_sampling.iteration_origin, source_count)
+    tp_complete_tokens = None
+    tp_complete_sampling = None
+    if tp_complete_output.FLAG in selected_hooks:
+        tp_complete_sampling = tp_complete_output.read_token_sampling(cfg.hook_config_path)
+        tp_complete_tokens = tp_complete_output.validate_config(
+            args, model_config, tp_world,
+            _parallel_world(parallel_state_module, "get_expert_model_parallel_world_size"),
+            _parallel_world(parallel_state_module, "get_expert_tensor_parallel_world_size"),
+            cp_world, tp_complete_sampling,
+        )
     requires_ep_topology_manifest = bool(
-        {"moe-inverse-map", "moe-packed-weighted-output"} & selected_hooks
+        {"moe-inverse-map", "moe-packed-weighted-output", tp_complete_output.FLAG} & selected_hooks
     )
     if requires_ep_topology_manifest and not cfg.topology_manifest_path:
         raise ValueError(
@@ -2626,6 +2661,9 @@ def setup_megatron_dmi(
             _install_moe_inverse_map_hooks(unwrapped, capture_layers=capture_layers)
         if "moe-packed-weighted-output" in selected_hooks:
             _install_moe_packed_weighted_output_hooks(unwrapped, source_sampling, capture_layers=capture_layers)
+        if tp_complete_tokens is not None:
+            tp_complete_output.install_hooks(unwrapped, tokens=tp_complete_tokens,
+                sampling=tp_complete_sampling, capture_layers=capture_layers)
         if "router-summary" in selected_hooks:
             _install_router_summary_hooks(unwrapped, capture_layers=capture_layers)
         if "router-entropy" in selected_hooks:
@@ -2980,6 +3018,9 @@ def setup_megatron_dmi(
                 parallel_state=parallel_state_module,
                 dist_module=dist_for_rank,
                 source_sampling=source_sampling,
+                tp_complete_metadata=(tp_complete_output.capture_metadata(
+                    tp_complete_tokens, tp_complete_sampling)
+                    if tp_complete_tokens is not None else None),
             )
             if rank == 0 and host_engine is not None:
                 manifest_json = json.dumps(manifest.to_dict())
