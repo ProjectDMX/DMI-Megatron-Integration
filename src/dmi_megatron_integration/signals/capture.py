@@ -109,6 +109,9 @@ def compile_capture_plan(document, *, base_table='dmi_training_tensors'):
             payload_sources = [source for source in query_sources if source.get('table') in payload_tables]
             scope = query.get('scope', {})
             phases = event_phases if scope.get('event') == 'current' else PHASES
+            if 'previous' in scope.get('training_iteration', {}):
+                # An earlier train iteration of a train root.
+                phases = frozenset(('train',))
             if 'phase' in scope:
                 phases = phases & _phase(scope['phase'], signal.name)
             where = query.get('where', {})

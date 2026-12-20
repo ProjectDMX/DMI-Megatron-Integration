@@ -1,5 +1,5 @@
 """Storage-side Signal declarations. Importing this module has no runtime side effects."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from collections.abc import Callable, Mapping
 import re
 
@@ -46,8 +46,14 @@ def validate_query(query):
     if 'phase' in scope and scope['phase'] not in ('train', 'valid', 'test'):
         raise ValueError('scope.phase must be train, valid, or test')
     if 'training_iteration' in scope:
-        check_keys(scope['training_iteration'], ('through', 'from'), 'training_iteration')
-        for value in scope['training_iteration'].values():
+        bounds = scope['training_iteration']
+        check_keys(bounds, ('through', 'from', 'previous'), 'training_iteration')
+        if 'previous' in bounds:
+            if len(bounds) != 1 or 'event' in scope:
+                raise ValueError('training_iteration.previous cannot be combined with from, through or scope.event')
+            if type(bounds['previous']) is not int or bounds['previous'] < 1:
+                raise ValueError('training_iteration.previous must be a positive integer')
+        for value in bounds.values():
             if type(value) is not int or value < 0:
                 raise ValueError('training_iteration bounds must be nonnegative integers')
     if 'layers' in scope and (not isinstance(scope['layers'], list) or any(type(x) is not int for x in scope['layers'])):
@@ -69,6 +75,7 @@ class Signal:
     transform: Callable
     outputs: tuple[Output, ...]
     cache_once: bool = False
+    params: Mapping = field(default_factory=dict)
 
 
 class Row(dict):

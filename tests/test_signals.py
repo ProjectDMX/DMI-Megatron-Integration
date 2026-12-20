@@ -593,3 +593,112 @@ def test_config_rejects_unknown_scope_phase():
         parse_config({'signals': [document]})
     document['inputs'][0]['scope'] = {'phase': 'valid'}
     parse_config({'signals': [document]})
+
+
+def with_params(rows, *, scale, label='none'):
+    CALLS.append(('with_params', scale, label))
+    return ([{'id': row.id, 'value': row.value * scale} for row in rows],)
+
+
+class _MemoryStorage:
+    """Worker-facing storage double: every input query returns the same rows."""
+
+    def __init__(self, rows):
+        self.rows, self.written = rows, []
+
+    def load_completed(self, run_id):
+        return set()
+
+    def record_completed(self, run_id, keys):
+        pass
+
+    def read(self, query, event, virtuals):
+        return [Row(row) for row in self.rows]
+
+    def write(self, output, rows):
+        self.written.append((output.name, rows))
+
+
+def test_params_are_passed_as_keyword_arguments():
+    document = declaration(transform='with_params')
+    document['params'] = {'scale': 3, 'label': 'x'}
+    registry = parse_config({'signals': [document]})
+    assert registry.signals['root'].params == {'scale': 3, 'label': 'x'}
+    storage = _MemoryStorage([{'id': 1, 'value': 2.0}])
+    CALLS.clear()
+    SignalWorker(registry, storage).execute('root', Event('r', 'validation_end', 'valid', 1))
+    assert CALLS == [('with_params', 3, 'x')]
+    [(name, rows)] = storage.written
+    assert name == 'result' and [dict(row) for row in rows] == [{'id': 1, 'value': 6.0}]
+
+
+def test_signal_without_params_is_called_positionally():
+    outputs = [{'table': 'result', 'columns': [{'name': 'id', 'type': 'Int64'}, {'name': 'score', 'type': 'Float64'}]}]
+    registry = parse_config({'signals': [declaration(transform='selected', outputs=outputs)]})
+    assert registry.signals['root'].params == {}
+    storage = _MemoryStorage([{'id': 1, 'value': 2.0}])
+    CALLS.clear()
+    SignalWorker(registry, storage).execute('root', Event('r', 'validation_end', 'valid', 1))
+    assert CALLS == ['selected']
+
+
+@pytest.mark.parametrize('params', [[1, 2], 'scale', {'not-an-identifier': 1}])
+def test_config_rejects_invalid_params(params):
+    document = declaration(transform='with_params')
+    document['params'] = params
+    with pytest.raises(ValueError, match='params'):
+        parse_config({'signals': [document]})
+
+
+@pytest.mark.parametrize('bounds', [{'previous': 0}, {'previous': -1}, {'previous': True},
+                                    {'previous': 1, 'from': 0}, {'previous': 1, 'through': 3}])
+def test_config_rejects_invalid_previous_scope(bounds):
+    document = declaration(event='iteration_end')
+    document['inputs'][0]['scope'] = {'training_iteration': bounds}
+    with pytest.raises(ValueError, match='previous'):
+        parse_config({'signals': [document]})
+
+
+def test_config_rejects_previous_with_current_event():
+    document = declaration(event='iteration_end')
+    document['inputs'][0]['scope'] = {'event': 'current', 'training_iteration': {'previous': 1}}
+    with pytest.raises(ValueError, match='previous'):
+        parse_config({'signals': [document]})
+
+
+def _train_iteration(storage, coords, batch, attempts):
+    """Seed payload rows and iteration metadata; the last attempt advances."""
+    columns = storage.schema('raw_iteration_metadata')
+    names = [n for n, _ in columns]
+    for attempt in attempts:
+        payload(storage, coords, 0, attempt, batch=batch, phase='train')
+    for attempt in attempts:
+        if attempt < 0:
+            continue
+        status = 1 if attempt == attempts[-1] else 0
+        values = ('r', 'train', batch, batch, 0, 0, attempt, status, 0, 1)
+        storage._insert('raw_iteration_metadata', [dict(zip(names, values))], columns)
+
+
+def test_previous_scope_reads_the_earlier_advancing_attempt(storage):
+    coords = capture_tables(storage)
+    _train_iteration(storage, coords, 4, [-1])  # initial snapshot, not an attempt
+    _train_iteration(storage, coords, 5, [0])
+    _train_iteration(storage, coords, 6, [0, 1])  # attempt 0 retried
+    _train_iteration(storage, coords, 7, [0])
+    query = {'from': {'table': 'raw'}, 'select': ['*'], 'scope': {'training_iteration': {'previous': 1}}}
+    event = Event('r', 'iteration_end', 'train', 7, global_batch_id=7, attempt_id=0)
+    rows = storage.read(query, event, {})
+    assert {(r.global_batch_id, r.attempt_id) for r in rows} == {(6, 1)}
+    query['scope']['training_iteration']['previous'] = 2
+    assert {(r.global_batch_id, r.attempt_id) for r in storage.read(query, event, {})} == {(5, 0)}
+    first = Event('r', 'iteration_end', 'train', 5, global_batch_id=5, attempt_id=0)
+    query['scope']['training_iteration']['previous'] = 1
+    assert storage.read(query, first, {}) == []
+
+
+def test_previous_scope_requires_a_train_iteration_root(storage):
+    capture_tables(storage)
+    query = {'from': {'table': 'raw'}, 'select': ['*'], 'scope': {'training_iteration': {'previous': 1}}}
+    with pytest.raises(ValueError, match='previous'):
+        storage.read(query, Event('r', 'validation_end', 'valid', 7), {})

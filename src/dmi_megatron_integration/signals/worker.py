@@ -51,7 +51,7 @@ class SignalWorker:
                         producer, index = self.registry.outputs[source['signal']]
                         virtuals[source['signal']] = (producer.outputs[index], invoke(producer)[index])
                 arguments.append(self.storage.read(query, event, virtuals))
-            returned = signal.transform(*arguments)
+            returned = signal.transform(*arguments, **signal.params)
             if not isinstance(returned, (tuple, list)) or len(returned) != len(signal.outputs):
                 raise ValueError(f'{signal.name}: return one row collection per output mapping')
             results = tuple(normalize_rows(rows, output.columns) for rows, output in zip(returned, signal.outputs))

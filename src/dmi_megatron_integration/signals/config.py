@@ -1,5 +1,6 @@
 """YAML loading without connecting to storage or importing Megatron startup."""
 import importlib
+import re
 from pathlib import Path
 from .definition import Signal, Output, identifier, check_keys, validate_query
 from .registry import Registry
@@ -27,7 +28,7 @@ def parse_config(document, *, transform_resolver=resolve_transform):
         raise ValueError('signals must be a list')
     signals = []
     for item in document['signals']:
-        check_keys(item, ('name', 'inputs', 'trigger', 'transform', 'output', 'cache'), 'Signal')
+        check_keys(item, ('name', 'inputs', 'trigger', 'transform', 'output', 'cache', 'params'), 'Signal')
         name = identifier(item['name'])
         trigger = item['trigger']
         check_keys(trigger, ('event', 'phase', 'every_n_iterations', 'training_iteration_min'), 'trigger')
@@ -40,6 +41,12 @@ def parse_config(document, *, transform_resolver=resolve_transform):
         for key in ('every_n_iterations', 'training_iteration_min'):
             if key in trigger and (type(trigger[key]) is not int or trigger[key] < (1 if key == 'every_n_iterations' else 0)):
                 raise ValueError(f'{name}: invalid {key}')
+        params = item.get('params', {})
+        if not isinstance(params, dict):
+            raise ValueError(f'{name}: params must be a mapping')
+        for key in params:
+            if not isinstance(key, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key):
+                raise ValueError(f'{name}: params keys must be identifiers, got {key!r}')
         cache = item.get('cache', {})
         check_keys(cache, ('mode',), 'cache')
         if cache and (cache.get('mode') != 'once' or trigger['event'] != 'on_demand'):
@@ -65,7 +72,7 @@ def parse_config(document, *, transform_resolver=resolve_transform):
             from .storage import physical_columns
             physical_columns(columns)  # Validate types before creating the worker.
             outputs.append(Output(kind, identifier(output[kind]), tuple(columns)))
-        signals.append(Signal(name, tuple(item['inputs']), dict(trigger), transform_resolver(item['transform']), tuple(outputs), bool(cache)))
+        signals.append(Signal(name, tuple(item['inputs']), dict(trigger), transform_resolver(item['transform']), tuple(outputs), bool(cache), dict(params)))
     return Registry(signals)
 
 

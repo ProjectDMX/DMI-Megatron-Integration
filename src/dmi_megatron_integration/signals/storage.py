@@ -264,6 +264,24 @@ class ClickHouseStorage:
                                               + ' WHERE ' + ' AND '.join(predicates) + ')')
                 elif 'training_iteration_id' in columns:
                     conditions.append(field('training_iteration_id') + ' = ' + bind(event.training_iteration))
+            if 'previous' in scope.get('training_iteration', {}):
+                if event.event != 'iteration_end' or event.phase != 'train':
+                    raise ValueError('training_iteration.previous needs a train iteration_end root')
+                steps = scope['training_iteration']['previous']
+                if 'training_iteration_id' in columns:
+                    conditions.append(field('training_iteration_id') + ' = ' + bind(event.training_iteration - steps))
+                elif {'phase', 'global_batch_id', 'model_id'} <= columns:
+                    batch = event.global_batch_id - steps
+                    conditions.extend([field('phase') + " = 'train'", field('global_batch_id') + ' = ' + bind(batch)])
+                    if 'attempt_id' in columns:
+                        # The advancing attempt only; the initial snapshot (attempt -1) is not one.
+                        meta = self.table(self.base_table + '_iteration_metadata')
+                        conditions.append(field('attempt_id') + ' IN (SELECT attempt_id FROM ' + meta
+                                          + ' WHERE model_id = ' + bind(event.run_id) + " AND status = 1 AND phase = 'train'"
+                                          + ' AND global_batch_id = ' + bind(batch) + ')')
+                else:
+                    raise ValueError('training_iteration.previous needs iteration metadata or a training_iteration_id column')
+                continue
             if 'training_iteration' in scope:
                 bounds = scope['training_iteration']
                 if 'training_iteration_id' in columns:

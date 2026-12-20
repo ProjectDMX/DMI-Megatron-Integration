@@ -218,3 +218,15 @@ def test_yaml_startup_installs_requested_hooks_and_phase_guards(tmp_path):
             handle.close()
         set_active_megatron_schedule_runtime(None)
         FakeAdaptor.instances.clear()
+
+
+def test_previous_scope_plans_train_capture_only():
+    document = {'signals': [
+        {'name': 'qk', 'trigger': {'event': 'iteration_end', 'phase': 'train'},
+         'inputs': [{'from': {'table': 'dmi_training_tensors'},
+                     'where': {'act_name': {'in': ['query_projection_weight', 'key_projection_weight']}},
+                     'scope': {'training_iteration': {'previous': 1}}}],
+         'transform': 'x:y', 'output': [{'table': 't', 'columns': [{'name': 'a', 'type': 'Int64'}]}]}]}
+    plan = compile_capture_plan(document)
+    assert plan == {'train': frozenset({'q-weights', 'k-weights'}), 'valid': frozenset(), 'test': frozenset()}
+
