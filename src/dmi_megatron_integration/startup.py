@@ -18,6 +18,7 @@ from dmi.api.v1 import (
     OutputStorage,
     RecordType,
     TransportType,
+    OutputSizingMode,
 )
 
 from .topology.ep_topology_manifest import (
@@ -79,6 +80,7 @@ class MegatronDMIConfig:
     enabled: bool = False
     exact_resume: bool = False
     hook_selection: str = "router-summary"
+    layer_stride: int = 1
     recompute_hook: str | None = None
     no_recompute_hook: str | None = None
     dataset_provenance_mode: str = "auto"
@@ -274,6 +276,7 @@ def resolve_megatron_dmi_config(
         hook_selection=str(
             _env_value(args, "dmi_hook_selection", environ, "DMI_HOOK_SELECTION", "router-summary")
         ),
+        layer_stride=int(getattr(args, "dmi_layer_stride", 1)),
         recompute_hook=_env_value(
             args,
             "dmi_recompute_hook",
@@ -1165,6 +1168,47 @@ def _install_router_topk_hooks(model: Any, *, dtype: torch.dtype) -> None:
             )
 
 
+def _install_moe_input_hooks(model: Any) -> None:
+    """Capture sequence-sharded MoE inputs before dispatch metadata computation."""
+    roots = model if isinstance(model, list) else [model]
+    for root in roots:
+        for module in root.modules():
+            if module.__class__.__name__ != "MoELayer":
+                continue
+            dispatcher = module.token_dispatcher
+            if dispatcher.__class__.__name__ != "MoEAlltoAllTokenDispatcher":
+                raise NotImplementedError(
+                    "DMI moe-input requires Megatron's AlltoAll token dispatcher"
+                )
+            existing = getattr(module, "dmi_moe_input", None)
+            if existing is None:
+                module.add_module(
+                    "dmi_moe_input",
+                    _make_hook(
+                        MegatronHookSpec(
+                            name="moe_input",
+                            layer_no=int(module.layer_number) - 1,
+                            outputs=[
+                                MegatronOutputSpec(
+                                    name="moe_input",
+                                    input_shape=[DimSpec.SEQ, DimSpec.BATCH, DimSpec.HIDDEN],
+                                    output_shape=[DimSpec.ACTUAL_TOKEN_PACKED, DimSpec.HIDDEN],
+                                    dtype=module.config.params_dtype,
+                                    transport_type=TransportType.SEQ_PREFIX_PACK,
+                                )
+                            ],
+                            shard_policy=ShardPolicy.TP_SEQUENCE_SHARDED,
+                            enabled_by=frozenset({"moe-input"}),
+                        ),
+                        hook_phase=HookPhase.FWD,
+                    ),
+                )
+                existing = module.dmi_moe_input
+            elif not isinstance(existing, HookPointV1):
+                raise TypeError("layer.dmi_moe_input exists but is not HookPointV1")
+            dispatcher.dmi_moe_input = existing
+
+
 def _install_moe_inverse_map_hooks(model: Any) -> None:
     roots = model if isinstance(model, list) else [model]
     for root in roots:
@@ -1194,6 +1238,7 @@ def _install_moe_inverse_map_hooks(model: Any) -> None:
                                     # it neither sizes nor validates the eager payload.  This
                                     # first-milestone hook must remain outside CUDA Graph replay.
                                     input_shape=[DimSpec.ACTUAL_TOKEN_PACKED],
+                                    sizing_mode=OutputSizingMode.RUNTIME_SIZED,
                                     output_shape=[DimSpec.ACTUAL_TOKEN_PACKED],
                                     dtype=torch.int64,
                                     transport_type=TransportType.IDENTITY,
@@ -1240,6 +1285,7 @@ def _install_moe_packed_weighted_output_hooks(model: Any) -> None:
                             # annotations, not eager sizing or validation inputs.  CUDA Graph
                             # support requires a separate fixed-capacity or dynamic-plan design.
                             input_shape=[DimSpec.ACTUAL_TOKEN_PACKED, DimSpec.HIDDEN],
+                            sizing_mode=OutputSizingMode.RUNTIME_SIZED,
                             output_shape=[DimSpec.ACTUAL_TOKEN_PACKED, DimSpec.HIDDEN],
                             dtype=module.config.params_dtype,
                             transport_type=TransportType.IDENTITY,
@@ -1887,6 +1933,35 @@ def _resolve_tp_sequence_shard_policies(
         _print_warning(message)
 
 
+def _select_hook_layers(
+    hooks: list[MegatronHookBinding], *, num_layers: int, layer_stride: int,
+) -> list[MegatronHookBinding]:
+    """Resolve a global layer stride into fixed selectors before hook binding."""
+    if layer_stride == 1:
+        return hooks
+    selected_layers = tuple(range(0, num_layers, layer_stride))
+    selected: list[MegatronHookBinding] = []
+    for binding in hooks:
+        hook = binding.hook
+        spec = _megatron_hook_spec(hook)
+        if spec.layer_placement in (HookLayerPlacement.EVERY_LAYER, HookLayerPlacement.LAYER_SET):
+            selector = selected_layers
+            if spec.layer_placement is HookLayerPlacement.LAYER_SET:
+                existing = {
+                    _resolve_layer_selector(layer, num_layers)
+                    for layer in spec.layer_selector
+                }
+                selector = tuple(layer for layer in selected_layers if layer in existing)
+            if spec.layer_no not in selector:
+                hook.enabled = False
+                continue
+            hook._dmi_megatron_spec = replace(
+                spec, layer_placement=HookLayerPlacement.LAYER_SET, layer_selector=selector,
+            )
+        selected.append(binding)
+    return selected
+
+
 def _active_hooks_for_rank(
     hooks: list[MegatronHookBinding],
     rank_ctx: MegatronRankContext,
@@ -2318,6 +2393,8 @@ def setup_megatron_dmi(
     cfg = resolve_megatron_dmi_config(args, explicit=explicit_config, environ=environ)
     if not cfg.enabled:
         return None
+    if cfg.layer_stride < 1:
+        raise ValueError("--dmi-layer-stride must be a positive integer")
     cfg = replace(
         cfg,
         recurring_d2h_windows_enabled=(
@@ -2460,12 +2537,13 @@ def setup_megatron_dmi(
         dims[DimSpec.NUM_EXPERTS] = _num_experts(model_config)
     if {
         "hidden-states",
+        "moe-input",
         "resid_final",
         "router-weights",
         "moe-packed-weighted-output",
     } & selected_hooks:
         dims[DimSpec.HIDDEN] = _hidden_size(model_config)
-    if {"router-logits", "router-topk", "hidden-states", "resid_final"} & selected_hooks:
+    if {"router-logits", "router-topk", "hidden-states", "moe-input", "resid_final"} & selected_hooks:
         dims[DimSpec.SEQ] = _seq_length(args)
     if selected_vocab_hooks:
         dims[DimSpec.SEQ] = _seq_length(args)
@@ -2524,6 +2602,8 @@ def setup_megatron_dmi(
                 unwrapped,
                 dtype=_router_logits_dtype(model_config),
             )
+        if "moe-input" in selected_hooks:
+            _install_moe_input_hooks(unwrapped)
         if "moe-inverse-map" in selected_hooks:
             _install_moe_inverse_map_hooks(unwrapped)
         if "moe-packed-weighted-output" in selected_hooks:
@@ -2584,6 +2664,9 @@ def setup_megatron_dmi(
                 "on the last pipeline stage"
             )
         selected_model_hooks = _collect_selected_hooks(unwrapped, cfg.hook_selection)
+        selected_model_hooks = _select_hook_layers(
+            selected_model_hooks, num_layers=rank_ctx.num_layers, layer_stride=cfg.layer_stride,
+        )
         has_selected_tp_sequence_hook = any(
             _megatron_hook_spec(binding.hook).shard_policy
             is ShardPolicy.TP_SEQUENCE_SHARDED
@@ -2676,6 +2759,20 @@ def setup_megatron_dmi(
                 unwrapped, rank_ctx=rank_ctx, selected_hooks=selected_hooks,
             )
             iteration_hooks.extend(qk_hooks)
+
+        if cfg.layer_stride != 1:
+            iteration_hooks = _select_hook_layers(
+                iteration_hooks, num_layers=rank_ctx.num_layers, layer_stride=cfg.layer_stride,
+            )
+            active_iteration_ids = {id(binding.hook) for binding in iteration_hooks}
+            router_weight_bindings = tuple(
+                binding for binding in router_weight_bindings
+                if id(binding.hook) in active_iteration_ids
+            )
+            qk_weight_bindings = tuple(
+                binding for binding in qk_weight_bindings
+                if id(binding[0]) in active_iteration_ids
+            )
 
         for binding in (*active_model_hooks, *iteration_hooks):
             binding.hook.megatron_distributed_info = distributed_info
