@@ -116,8 +116,7 @@ waits for preceding producers and drains the evaluation tail through D2H before
 resuming learning; it does not flush the storage sink. Learned grants and
 terminal fallback survive the transition and checkpoint saves, while incomplete
 timing observations spanning them are discarded. Moving directly from
-validation to test keeps fallback active. With `--dmi-d2h-window-debug`,
-phase-switch logs report the elapsed transition time.
+validation to test keeps fallback active.
 
 | CLI option | Default |
 |---|---|
@@ -137,5 +136,6 @@ interval is measured in full pattern periods (`32 * T` by default).
 
 Debugging prints rank-local pattern definitions with iteration/attempt,
 `(P, r, M)`, window count, period, and acceptance, plus DMI-core transfer
-decisions and completion results. Enable it with `--dmi-d2h-window-debug` or
+decisions and completion results, and each train/evaluation phase switch with
+its elapsed time. Enable it with `--dmi-d2h-window-debug` or
 `DMI_D2H_WINDOW_DEBUG=true`.
