@@ -112,9 +112,10 @@ Entering validation/test suspends window learning between drain batches without
 flushing the ring or synchronizing the training stream. Returning to training
 waits for preceding producers and drains the evaluation tail through D2H before
 resuming learning; it does not flush the storage sink. Learned grants and
-terminal fallback survive the transition, while incomplete timing observations
-spanning evaluation are discarded. Moving directly from validation to test
-keeps fallback active. Phase-switch logs report the elapsed transition time.
+terminal fallback survive the transition and checkpoint saves, while incomplete
+timing observations spanning them are discarded. Moving directly from
+validation to test keeps fallback active. With `--dmi-d2h-window-debug`,
+phase-switch logs report the elapsed transition time.
 
 | CLI option | Default |
 |---|---|

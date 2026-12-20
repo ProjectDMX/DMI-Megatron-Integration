@@ -1137,6 +1137,31 @@ def test_eval_suspends_windows_and_restores_training(before_pattern):
     assert len([c for c in calls if isinstance(c, tuple) and c[0] == "pattern"]) == 1
 
 
+@pytest.mark.parametrize("interruption", ["evaluation", "checkpoint"])
+def test_pp_rank_with_open_tail_redefines_same_pattern_at_counter_zero(interruption):
+    patterns = []
+    runtime = MegatronScheduleRuntime(FakePropagator())
+    runtime.adaptor = SimpleNamespace(record_runtime=SimpleNamespace(
+        define_d2h_window_pattern=lambda **kw: patterns.append(kw) or True,
+        advance_boundary=lambda: None,
+        set_d2h_window_suspended=lambda value: None,
+    ))
+    runtime.configure_d2h_windows(enabled=True)
+    runtime.prepare_d2h_windows(2, 1, 4)
+    runtime.first_forward_receive_boundary()
+    runtime.first_forward_compute_boundary()
+    runtime.last_backward_send_boundary()  # The continuous tail stays open.
+    if interruption == "evaluation":
+        runtime.enter_phase("valid", training_iteration_id_start=1)
+        runtime.enter_phase("train", training_iteration_id_start=2)
+    else:
+        runtime.interrupt_d2h_tail()
+    runtime.prepare_d2h_windows(2, 1, 4)
+    assert len(patterns) == 2
+    assert patterns[1] == patterns[0]
+    assert patterns[1]["initial_counter"] == 0
+
+
 @pytest.mark.parametrize("debug", [False, True])
 def test_window_phase_switch_prints_only_with_debug(monkeypatch, capsys, debug):
     import dmi_megatron_integration.schedule_runtime as module
