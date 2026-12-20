@@ -26,23 +26,25 @@ def intersect_maps(storage, projection):
 
 
 def qk_projection_ranges(*, heads, groups, head_dim, hidden, tp_rank, tp_size,
-                         element_size, projection):
+                         element_size, projection, attention_output_gate=False):
     """Map a contiguous TP slice of grouped QKV to global Q or K bytes.
 
     This also covers TP > KV heads: physical TP boundaries may cut a Q/K
-    group, and some TP ranks contain no K at all.
+    group, and some TP ranks contain no K at all. Gated SelfAttention stores
+    each group as [Q, gate, K, V]; gate rows are never part of either output.
     """
     if projection not in ('q', 'k') or heads % groups:
         raise ValueError('Invalid Q/K projection layout')
     qrows = heads // groups * head_dim
-    group_rows = qrows + 2 * head_dim
+    gate_rows = qrows if attention_output_gate else 0
+    group_rows = qrows + gate_rows + 2 * head_dim
     total_rows = groups * group_rows
     if total_rows % tp_size:
         raise ValueError('Fused QKV rows must be divisible by TP size')
     row_bytes = hidden * element_size
     local_rows = total_rows // tp_size
     begin, end = tp_rank * local_rows, (tp_rank + 1) * local_rows
-    width, offset = (qrows, 0) if projection == 'q' else (head_dim, qrows)
+    width, offset = (qrows, 0) if projection == 'q' else (head_dim, qrows + gate_rows)
     ranges = []
     for group in range(groups):
         start = group * group_rows + offset
@@ -164,8 +166,11 @@ class WeightCapture:
                     f'source={self.source.kind} range=({start}, {size}) '
                     f'available_bytes={source.numel()}')
             parts.append(source[start:start + size])
-        # Cat materializes assigned fragments only; the DMI producer then copies
-        # into the ring on this same stream before the optimizer may mutate it.
+        # Nonempty captures currently make two GPU copies before D2H:
+        # torch.cat copies assigned fragments into a temporary packed tensor,
+        # then the DMI producer copies that tensor into the GPU ring on this
+        # same stream before the optimizer may mutate the weights. Rank
+        # deduplication reduces the bytes but does not remove the packing copy.
         return torch.cat(parts) if parts else source.new_empty((0,))
 
 
@@ -214,7 +219,7 @@ def assign_weight_fragments(reports):
     return layouts
 
 
-def discover_weight_captures(model, rank_ctx, selected_hooks):
+def discover_weight_captures(model, rank_ctx, selected_hooks, *, capture_layers=None):
     roots = [model] if isinstance(model, torch.nn.Module) else list(model)
     captures, seen = [], set()
     for root in roots:
@@ -229,6 +234,8 @@ def discover_weight_captures(model, rank_ctx, selected_hooks):
             layer = int(module.layer_number) - 1
             if layer < 0:
                 raise ValueError('Weight hook requires a global layer number')
+            if capture_layers is not None and layer not in capture_layers:
+                continue
             config = module.config
             if getattr(config, 'fp8', None) or getattr(config, 'fp4', None):
                 raise NotImplementedError('Weight capture requires non-quantized model weights')
@@ -239,8 +246,6 @@ def discover_weight_captures(model, rank_ctx, selected_hooks):
                 shape = (int(config.num_moe_experts), int(config.hidden_size))
                 owner, projections = module, [('router_projection_weight', shape, None)]
             else:
-                if getattr(config, 'attention_output_gate', False):
-                    raise NotImplementedError('Weight capture does not support gated attention')
                 owner = module.linear_qkv
                 groups = int(config.num_query_groups)
                 heads = int(config.num_attention_heads)
@@ -254,7 +259,8 @@ def discover_weight_captures(model, rank_ctx, selected_hooks):
                     complete, shape, ranges = qk_projection_ranges(
                         heads=heads, groups=groups, head_dim=head_dim, hidden=hidden,
                         tp_rank=rank_ctx.tp_rank, tp_size=rank_ctx.tp_world_size,
-                        element_size=1, projection=short)
+                        element_size=1, projection=short,
+                        attention_output_gate=getattr(config, 'attention_output_gate', False))
                     projections.append((name, complete, ranges))
             source = resolve_weight_source(owner, 'weight', model_roots=roots, expected_shape=shape)
             if source.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
