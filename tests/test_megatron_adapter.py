@@ -2518,3 +2518,35 @@ def test_attach_constructs_allocator_only_for_retained_recompute_hooks():
         activation_recompute_enabled=False,
     )
     assert recompute_disabled.invocation_allocator is None
+
+
+@pytest.mark.parametrize("returned", ["tensor", "tuple", "hook_output"])
+def test_direct_packed_metadata_for_tuple_and_hook_output_hooks(returned):
+    from dmi.hooks.record import HookOutput
+    from dmi_megatron_integration.metadata_context import DMIMetadataContext
+    preprocess = {
+        "tensor": None,
+        "tuple": lambda x: (x, torch.zeros(1)),
+        "hook_output": lambda x: HookOutput(x),
+    }[returned]
+    hook = _make_hook(MegatronHookSpec(name="h", layer_no=0, outputs=[
+        MegatronOutputSpec(name="h", input_shape=[DimSpec.SEQ, DimSpec.BATCH, 4], output_shape=[-1, 4],
+                           dtype=torch.float32, transport_type=TransportType.SEQ_PREFIX_PACK)],
+        preprocess=preprocess))
+    context = DMIMetadataContext(max_num_microbatches=1, max_batch_size=2, num_scopes=1,
+                                 dims={DimSpec.SEQ: 8}, device=torch.device("cpu"))
+    context.set_active_fields(("valid_count",))
+    adaptor = _make_adaptor(FakeEngine(), "t", dims={DimSpec.SEQ: 8, DimSpec.BATCH: 2})
+    adaptor.attach_hooks(model_hooks=(MegatronHookBinding(hook=hook),), iteration_hooks=(),
+                         metadata_context=context)
+    adaptor.configure_eager_direct_packed_metadata(True)
+    context.begin_iteration(1)
+    context.ingest_microbatch(0, {"valid_count": (3, 2)})
+    assert adaptor.eager_direct_packed_allowed("valid")
+    context.skip_packed_current_copies = True
+    context.enter_scope("fwd", 0, 0)
+    context.skip_packed_current_copies = False
+    adaptor.set_direct_packed_microbatch(0)
+    valid, prefix = hook.spec.preprocess(torch.zeros(8, 2, 4)).producer_meta
+    assert valid.tolist() == [3, 2]
+    assert prefix.tolist() == [0, 3, 5]

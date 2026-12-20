@@ -2148,6 +2148,8 @@ class MegatronAdaptor:
         else:
             raise TypeError("Megatron hook output must begin with a Tensor")
         if spec.transport_type is TransportType.SEQ_PREFIX_PACK:
+            if id(hook) in self._eager_packed_info:
+                return HookOutput(output.tensor, self._packed_meta(hook))
             valid = self._current_valid_count(hook)
             direction = self._hook_phase(hook).name.lower()
             prefix = getattr(hook, f"valid_count_prefix_{direction}", None)
