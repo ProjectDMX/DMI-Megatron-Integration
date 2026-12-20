@@ -12,6 +12,7 @@ from typing import Any, Iterable, Sequence
 
 import torch
 
+from dmi_megatron_integration.materialization.reconstruction import ROW_KEYS, merge_token_means
 from tools.materialization.metrics import (
     coefficient_of_variation,
     materialize_pathway_windows,
@@ -547,6 +548,29 @@ def _materialize_iteration_loss_from_samples(
     return out
 
 
+def _merge_tensor_parallel_shards(shards):
+    """Merge one sample's per-TP-shard means, weighted by token count.
+
+    ``shards`` holds ``(shard_rank, token_start, token_end, value)``. A single
+    row is returned unchanged; with several, rows holding no tokens of the
+    sample are dropped before the token-weighted merge. Returns the shard rank
+    of the first token interval and the merged value.
+    """
+    if len(shards) == 1:
+        return shards[0][0], shards[0][3]
+    nonempty = sorted((shard for shard in shards if shard[2] > shard[1]), key=lambda shard: shard[1])
+    if not nonempty:
+        raise RuntimeError("Tensor-parallel router shards hold no tokens of the sample")
+    (merged,), = merge_token_means([
+        {name: 0 for name in ROW_KEYS} | {
+            "token_start": start, "token_end": end, "value": value,
+            "producer_rank": shard_rank, "shard_rank": shard_rank,
+        }
+        for shard_rank, start, end, value in nonempty
+    ])
+    return nonempty[0][0], merged["value"]
+
+
 def _materialize_router_entropy(rows: list[tuple[Any, ...]], args: argparse.Namespace):
     entropy_rows = [
         row for row in rows if str(_decode_cell(row[0])) == ROUTER_ENTROPY_ACT
@@ -557,8 +581,8 @@ def _materialize_router_entropy(rows: list[tuple[Any, ...]], args: argparse.Name
             "Router-entropy materialization requires FWD-only raw rows; "
             f"got directions={sorted(directions)}"
         )
-    grouped: dict[tuple[str, int, int], list[float]] = defaultdict(list)
     seen: set[tuple[Any, ...]] = set()
+    shards_by_sample: dict[tuple[Any, ...], list[tuple[int, int, int, float]]] = defaultdict(list)
     for row in entropy_rows:
         phase = str(_decode_cell(row[2]))
         gid = int(row[3])
@@ -571,7 +595,13 @@ def _materialize_router_entropy(rows: list[tuple[Any, ...]], args: argparse.Name
             raise RuntimeError(
                 f"Nonfinite router entropy at gid={gid}, layer={int(row[7])}: {value}"
             )
-        grouped[(phase, gid, int(row[7]))].append(value)
+        # One sample: every coordinate except shard_rank and its token range.
+        sample = (phase, gid, *(int(v) for v in row[4:8]), *(int(v) for v in row[11:14]))
+        shards_by_sample[sample].append((int(row[8]), int(row[9]), int(row[10]), value))
+    grouped: dict[tuple[str, int, int], list[float]] = defaultdict(list)
+    for sample, shards in shards_by_sample.items():
+        phase, gid, _dp, _microbatch, _sample_index, layer_no = sample[:6]
+        grouped[(phase, gid, layer_no)].append(_merge_tensor_parallel_shards(shards)[1])
     if not grouped:
         raise RuntimeError(f"Missing router entropy rows for act_name={ROUTER_ENTROPY_ACT!r}")
     out = []
@@ -710,7 +740,7 @@ def _read_router_probability_samples(
         SELECT
           direction, phase, global_batch_id, dp_rank, microbatch_id,
           sample_index, layer_no, shard_rank, attempt_id, invocation_id,
-          dataset_id, dtype, shape, bytes
+          dataset_id, dtype, shape, bytes, token_start, token_end
         FROM {_q(args.raw_db)}.{_q(args.raw_table)}
         WHERE model_id = %(model_id)s
           AND act_name = %(act_name)s
@@ -727,8 +757,8 @@ def _read_router_probability_samples(
             "phase": args.phase,
         },
     )
-    grouped: dict[
-        tuple[int, SampleCoordinate], dict[int, tuple[int, torch.Tensor]]
+    shards_by_sample: dict[
+        tuple[int, tuple[int, int, int], int], dict[int, tuple[int, int, int, torch.Tensor]]
     ] = defaultdict(dict)
     for row in rows:
         direction = str(_decode_cell(row[0]))
@@ -738,7 +768,9 @@ def _read_router_probability_samples(
                 f"Unexpected router-probability identity: direction={direction!r}, phase={phase!r}"
             )
         gid = int(row[2])
-        coordinate = (int(row[3]), int(row[4]), int(row[5]), int(row[7]))
+        sample = (int(row[3]), int(row[4]), int(row[5]))
+        shard_rank = int(row[7])
+        coordinate = sample + (shard_rank,)
         layer_no = int(row[6])
         dataset_id = int(row[10])
         if dataset_id < -1:
@@ -746,8 +778,8 @@ def _read_router_probability_samples(
                 f"Invalid router-probability dataset_id={dataset_id} at "
                 f"gid={gid}, sample={coordinate}, layer={layer_no}"
             )
-        layers = grouped[(gid, coordinate)]
-        if layer_no in layers:
+        shards = shards_by_sample[(gid, sample, layer_no)]
+        if shard_rank in shards:
             raise RuntimeError(
                 f"Duplicate router probability row for gid={gid}, sample={coordinate}, "
                 f"layer={layer_no}"
@@ -762,7 +794,22 @@ def _read_router_probability_samples(
             raise RuntimeError(
                 f"Router probability gid={gid}, layer={layer_no} is nonfinite or negative"
             )
-        layers[layer_no] = (dataset_id, tensor)
+        shards[shard_rank] = (int(row[14]), int(row[15]), dataset_id, tensor)
+
+    grouped: dict[
+        tuple[int, SampleCoordinate], dict[int, tuple[int, torch.Tensor]]
+    ] = defaultdict(dict)
+    for (gid, sample, layer_no), shards in shards_by_sample.items():
+        dataset_ids = {dataset_id for _start, _end, dataset_id, _tensor in shards.values()}
+        if len(dataset_ids) != 1:
+            raise RuntimeError(
+                f"Router sample gid={gid}, sample={sample}, layer={layer_no} has "
+                f"inconsistent dataset IDs across shards: {sorted(dataset_ids)}"
+            )
+        shard_rank, tensor = _merge_tensor_parallel_shards([
+            (rank, start, end, value) for rank, (start, end, _dataset, value) in shards.items()
+        ])
+        grouped[(gid, sample + (shard_rank,))][layer_no] = (dataset_ids.pop(), tensor)
 
     by_dataset_iteration: dict[
         DatasetIteration, list[tuple[SampleCoordinate, torch.Tensor]]

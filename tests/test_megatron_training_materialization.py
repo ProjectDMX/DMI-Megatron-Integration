@@ -251,8 +251,8 @@ def test_router_probability_reader_rejects_dataset_mismatch_across_layers() -> N
     tensor = torch.tensor([0.8, 0.2], dtype=torch.float32)
     encoded = (b"torch.float", [2], tensor.numpy().tobytes())
     rows = [
-        ("fwd", "train", 1, 0, 0, 0, 0, 0, 0, 0, 3, *encoded),
-        ("fwd", "train", 1, 0, 0, 0, 1, 0, 0, 0, 4, *encoded),
+        ("fwd", "train", 1, 0, 0, 0, 0, 0, 0, 0, 3, *encoded, 0, 16),
+        ("fwd", "train", 1, 0, 0, 0, 1, 0, 0, 0, 4, *encoded, 0, 16),
     ]
 
     class FakeClient:
@@ -338,3 +338,56 @@ def test_router_weight_consumer_merges_new_fragments_for_same_iteration(monkeypa
     monkeypatch.setattr(materializer,'_raw_execute',execute)
     result=materializer._read_router_weight_state(None,args,state_id=3,accepted_attempts={3:1})
     torch.testing.assert_close(result[0],expected['router_projection_weight'])
+
+
+def _entropy_row(sample, shard, start, end, value):
+    return ("router_token_entropy_mean", "fwd", "train", 1, 0, 0, sample, 0, shard,
+            start, end, 1, 0, 0, value)
+
+
+def test_router_entropy_merges_tensor_parallel_shards_by_token_count() -> None:
+    rows = [row for sample in (0, 1) for row in (
+        _entropy_row(sample, 0, 0, 8, 0.5),
+        _entropy_row(sample, 1, 8, 16, 1.5),
+        _entropy_row(sample, 2, 16, 16, 9.0),  # A shard holding no tokens of the sample.
+    )]
+    result = materializer._materialize_router_entropy(rows, _args())
+    assert result == [("training-run", "analysis", "train", 1, 1, 0, 1.0)]
+
+
+def test_router_entropy_single_shard_rows_are_unchanged() -> None:
+    rows = [_entropy_row(0, 0, 0, 16, 0.5), _entropy_row(1, 0, 0, 12, 1.5)]
+    result = materializer._materialize_router_entropy(rows, _args())
+    assert result == [("training-run", "analysis", "train", 1, 1, 0, 1.0)]
+
+
+def _router_probs_client(rows):
+    class FakeClient:
+        def execute(self, _query, _params, settings=None):
+            return rows
+    return FakeClient()
+
+
+def _probs_row(sample, layer, shard, start, end, probs):
+    tensor = torch.tensor(probs, dtype=torch.float32)
+    return ("fwd", "train", 1, 0, 0, sample, layer, shard, 0, 0, 3,
+            b"torch.float", [2], tensor.numpy().tobytes(), start, end)
+
+
+@pytest.mark.parametrize("tensor_parallel", [False, True])
+def test_router_probability_reader_merges_tensor_parallel_shards(tensor_parallel) -> None:
+    args = _args(raw_db="raw", raw_table="payload", expected_train_iters=1)
+    rows = []
+    for sample in (0, 1):
+        for layer in (0, 1):
+            if tensor_parallel:
+                rows += [_probs_row(sample, layer, 0, 0, 8, [0.5, 0.5]),
+                         _probs_row(sample, layer, 1, 8, 16, [0.9, 0.1]),
+                         _probs_row(sample, layer, 2, 16, 16, [0.0, 1.0])]
+            else:
+                rows.append(_probs_row(sample, layer, 0, 0, 16, [0.7, 0.3]))
+    result = materializer._read_router_probability_samples(_router_probs_client(rows), args, [1])
+    samples = result[(3, 1)]
+    assert [coordinate for coordinate, _ in samples] == [(0, 0, 0, 0), (0, 0, 1, 0)]
+    for _, tensor in samples:
+        torch.testing.assert_close(tensor, torch.tensor([[0.7, 0.3], [0.7, 0.3]]))
