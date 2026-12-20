@@ -629,7 +629,9 @@ class MegatronScheduleRuntime:
         if self.record_format is not None and (self.active or self._active_attempt_id is not None):
             raise RuntimeError("Cannot seal a phase with active capture or an unfinished attempt")
         self.interrupt_d2h_tail()
-        self._submit_phase_metadata("exit")
+        # A train segment that ran no iteration has no last iteration to report.
+        if self.phase != "train" or self._phase_global_end > self._phase_global_start:
+            self._submit_phase_metadata("exit")
         self._submit_eval_boundary("exit")
         if self.phase in self._next_phase_global_batch_id:
             self._next_phase_global_batch_id[self.phase] = int(self.global_batch_id)
@@ -1023,9 +1025,13 @@ class MegatronScheduleRuntime:
     def _submit_phase_metadata(self, boundary_type: str) -> None:
         if self.host_engine is None or self.record_format is None:
             return
+        training_iteration = self._phase_training_iteration_id
+        if self.phase == "train" and boundary_type == "exit":
+            # The last training iteration completed in the segment.
+            training_iteration = self._phase_global_end - 1
         self.host_engine.submit_record(
             "phase_metadata",
-            (str(self.adaptor.model_id), self.phase, int(self._phase_training_iteration_id),
+            (str(self.adaptor.model_id), self.phase, int(training_iteration),
              int(self._phase_eval_index), int(self.producer_rank), boundary_type,
              int(self._phase_global_start), int(self._phase_global_end), int(self._phase_expected_count)),
             ("string", "string", "int64", "int32", "int32", "string", "int64", "int64", "int64"),

@@ -113,7 +113,8 @@ within that root execution.
 
 Supported root events are `iteration_end`, `validation_end`, and `phase_end`.
 Optional `phase`, `every_n_iterations`, and inclusive `training_iteration_min`
-filter root events. For training-only iteration monitoring, specify
+filter root events. The training iteration of a train `phase_end` is the last
+iteration of the segment. For training-only iteration monitoring, specify
 `phase: train`. `on_demand` is explicit and cannot launch as a root.
 
 ## One-shot cache

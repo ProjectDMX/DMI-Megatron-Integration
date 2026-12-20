@@ -129,3 +129,40 @@ def test_validations_at_different_iterations_keep_index_zero():
     exits = [(r[2], r[3]) for layout, r, _ in rows
              if layout == 'phase_metadata' and r[5] == 'exit' and r[1] == 'valid']
     assert exits == [(2, 0), (4, 0)]
+
+
+def _train_segment(runtime, first, last):
+    runtime.enter_phase('train', training_iteration_id_start=first, global_batch_id_start=first)
+    for iteration in range(first, last + 1):
+        runtime.begin_logical_iteration(iteration)
+        runtime.begin_attempt(0)
+        runtime.finish_attempt(1)
+        runtime.finish_logical_iteration()
+
+
+def test_train_phase_end_carries_the_last_iteration_of_the_segment():
+    from dmi_megatron_integration.signals.events import Event, matches
+    runtime, rows = runtime_with_records()
+    _train_segment(runtime, 1, 2)
+    _eval_pass(runtime, 'valid', 2, 1)
+    _train_segment(runtime, 3, 4)
+    _eval_pass(runtime, 'valid', 4, 2)
+    runtime.seal_current_phase()
+    exits = [(r[2], r[6], r[7]) for layout, r, _ in rows
+             if layout == 'phase_metadata' and r[5] == 'exit' and r[1] == 'train']
+    assert exits == [(2, 1, 3), (4, 3, 5)]
+    events = [Event('r', 'phase_end', 'train', label) for label, _, _ in exits]
+    assert all(matches({'event': 'phase_end', 'phase': 'train', 'every_n_iterations': 2}, e)
+               for e in events)
+
+
+def test_empty_train_segment_writes_no_train_exit_row():
+    runtime, rows = runtime_with_records()
+    _train_segment(runtime, 1, 2)
+    _eval_pass(runtime, 'valid', 2, 1)
+    # Exit at the evaluation iteration: train is re-entered, then the run closes.
+    runtime.enter_phase('train', training_iteration_id_start=3, global_batch_id_start=3)
+    runtime.seal_current_phase()
+    exits = [(r[2], r[6], r[7]) for layout, r, _ in rows
+             if layout == 'phase_metadata' and r[5] == 'exit' and r[1] == 'train']
+    assert exits == [(2, 1, 3)]
