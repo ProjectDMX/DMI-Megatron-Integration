@@ -13,9 +13,11 @@ os.environ.setdefault("FLASHINFER_WORKSPACE_BASE", "/tmp/dmi-flashinfer-tests")
 
 ROOT = Path(__file__).resolve().parents[1]
 MEGATRON_ROOT = ROOT / "third_party" / "megatron-lm"
-for path in (str(ROOT), str(MEGATRON_ROOT)):
-    if path not in sys.path:
-        sys.path.insert(0, path)
+# ROOT goes first: Megatron also has a top-level ``tools`` package.
+for path in (str(MEGATRON_ROOT), str(ROOT)):
+    if path in sys.path:
+        sys.path.remove(path)
+    sys.path.insert(0, path)
 
 from dmi_megatron_integration.dynamic_mixture import (  # noqa: E402
     DynamicBlendedDataset,
