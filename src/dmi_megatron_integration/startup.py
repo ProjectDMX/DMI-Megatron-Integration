@@ -652,7 +652,7 @@ def _layer_placement_allows(spec: MegatronHookSpec, rank_ctx: MegatronRankContex
 def _shard_policy_allows(spec: MegatronHookSpec, rank_ctx: MegatronRankContext) -> bool:
     policy = spec.shard_policy
     if policy == ShardPolicy.REPLICATED:
-        return rank_ctx.tp_rank == 0 and rank_ctx.ep_rank == 0 and rank_ctx.cp_rank == 0
+        return rank_ctx.tp_rank == 0 and rank_ctx.cp_rank == 0
     if policy == ShardPolicy.GLOBAL_RANK_SHARDED:
         return True
     if policy in (ShardPolicy.TP_SHARDED, ShardPolicy.TP_SEQUENCE_SHARDED):

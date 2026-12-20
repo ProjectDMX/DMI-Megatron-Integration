@@ -517,6 +517,39 @@ def test_tp_sharded_policies_keep_every_shard_with_expert_parallel_folding(
     assert active[0].record_shard_rank == tp_rank
 
 
+def test_replicated_per_sample_hook_keeps_every_data_parallel_rank_with_expert_parallel():
+    # EP ranks are carved from DP ranks and hold different samples.
+    hook = _make_hook(
+        MegatronHookSpec(
+            name="vocab_logits",
+            layer_no=0,
+            outputs=(
+                MegatronOutputSpec(
+                    name="vocab_logits",
+                    input_shape=(DimSpec.SEQ, DimSpec.BATCH, 2),
+                    output_shape=(DimSpec.ACTUAL_TOKEN_PACKED, 2),
+                    dtype=torch.float32,
+                    transport_type=TransportType.SEQ_PREFIX_PACK,
+                ),
+            ),
+            shard_policy=ShardPolicy.REPLICATED,
+        ),
+        hook_phase=HookPhase.FWD,
+    )
+    emitted = []
+    for dp_rank in range(2):
+        for tp_rank in range(2):
+            rank_ctx = MegatronRankContext(
+                global_rank=dp_rank * 2 + tp_rank, tp_rank=tp_rank, tp_world_size=2,
+                pp_rank=0, pp_world_size=1, dp_rank=dp_rank, dp_world_size=2,
+                cp_rank=0, cp_world_size=1, ep_rank=dp_rank, ep_world_size=2,
+                vp_rank=None, num_layers=1,
+            )
+            if _active_hooks_for_rank([MegatronHookBinding(hook)], rank_ctx):
+                emitted.append((dp_rank, tp_rank))
+    assert emitted == [(0, 0), (1, 0)]
+
+
 @pytest.mark.parametrize("input_layout", [HookInputLayout.SEQ_BATCH, HookInputLayout.PACKED_SEGMENTED])
 @pytest.mark.parametrize("cp_world_size", [1, 2])
 def test_loss_summary_keeps_each_dp_and_cp_rank_once_on_last_pipeline_stage(
