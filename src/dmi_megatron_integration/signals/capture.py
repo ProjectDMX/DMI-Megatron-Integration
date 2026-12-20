@@ -151,6 +151,64 @@ def compile_capture_plan(document, *, base_table='dmi_training_tensors'):
     return {phase: frozenset(hooks) for phase, hooks in plan.items()}
 
 
+# Rows written only in the train phase (weight snapshots before the optimizer
+# update, and the gradient norm).
+TRAIN_ONLY_OBSERVATIONS = frozenset((
+    'query_projection_weight', 'key_projection_weight', 'router_projection_weight', 'grad_norm',
+))
+
+
+def _named_observations(predicate):
+    if isinstance(predicate, str):
+        return {predicate}
+    if isinstance(predicate, Mapping) and set(predicate) == {'eq'}:
+        return {predicate['eq']}
+    if isinstance(predicate, Mapping) and set(predicate) == {'in'} and isinstance(predicate['in'], list):
+        return set(predicate['in'])
+    return set()
+
+
+def check_train_only_current_reads(registry, *, base_table='dmi_training_tensors'):
+    """Reject `scope.event: current` reads of train-only rows by roots that fire outside train.
+
+    Such reads are always empty outside train. The Signal worker runs this check
+    when it loads its configuration; training capture planning does not.
+    """
+    payload_tables = {base_table, base_table + '_scalar_float', base_table + '_scalar_int'}
+
+    def visit(root, signal, seen):
+        if signal.name in seen:
+            return
+        seen.add(signal.name)
+        for query in signal.inputs:
+            query_sources = sources(query)
+            payload_sources = [source for source in query_sources if source.get('table') in payload_tables]
+            where = query.get('where', {})
+            for source in query_sources:
+                if 'signal' in source:
+                    visit(root, registry.outputs[source['signal']][0], seen)
+                    continue
+                if source not in payload_sources or query.get('scope', {}).get('event') != 'current':
+                    continue
+                alias = source.get('as', source['table'])
+                predicate = where.get(alias + '.act_name')
+                if predicate is None and len(payload_sources) == 1:
+                    predicate = where.get('act_name')
+                names = sorted(_named_observations(predicate) & TRAIN_ONLY_OBSERVATIONS)
+                if names:
+                    raise ValueError(
+                        f'{root.name}: {signal.name} reads train-only rows {names} with '
+                        'scope.event: current, but the root can fire outside train; '
+                        'add phase: train to its trigger'
+                    )
+
+    for root in registry.signals.values():
+        event = root.trigger['event']
+        if event == 'on_demand' or root.trigger.get('phase') == 'train':
+            continue
+        visit(root, root, set())
+
+
 def load_capture_plan(path, *, base_table='dmi_training_tensors'):
     import yaml
     with open(path) as stream:

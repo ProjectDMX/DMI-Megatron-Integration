@@ -1,6 +1,7 @@
 """Run with python -m dmi_megatron_integration.signals CONFIG --run-id RUN ..."""
 import argparse
 import os
+from .capture import check_train_only_current_reads
 from .config import load_config
 from .events import EventPoller
 from .storage import ClickHouseStorage
@@ -21,6 +22,7 @@ def main():
     parser.add_argument('--poll-interval', type=float, default=0.1)
     args = parser.parse_args()
     registry = load_config(args.config)
+    check_train_only_current_reads(registry, base_table=args.table)
     from clickhouse_driver import Client
     client = Client(host=args.host, port=args.port, user=args.user, password=os.environ.get('DMX_DB_PASSWORD', ''), database=args.database)
     storage = ClickHouseStorage(client, database=args.database, base_table=args.table, num_layers=args.num_layers)

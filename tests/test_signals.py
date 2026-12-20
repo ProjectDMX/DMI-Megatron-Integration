@@ -495,3 +495,69 @@ def test_completion_rows_are_per_run(storage):
     other = _ReadyPoller([Event('other', 'validation_end', 'valid', 1)], run_id='other')
     assert len(SignalWorker(registry, storage).poll_once(other)) == 1
     assert CALLS == ['identity', 'identity']
+
+
+def _weight_root(trigger, via_helper=False, act_name='query_projection_weight', table='raw'):
+    reader = {'from': {'table': table}, 'select': ['*'], 'where': {'act_name': act_name},
+              'scope': {'event': 'current'}}
+    if not via_helper:
+        root = dict(name='root', trigger=trigger, inputs=[reader],
+                    transform='tests.test_signals:identity',
+                    output=[{'table': 'result', 'columns': _value_columns()}])
+        return {'signals': [root]}
+    helper = dict(name='helper', trigger={'event': 'on_demand'}, inputs=[reader],
+                  transform='tests.test_signals:identity',
+                  output=[{'signal': 'w', 'columns': _value_columns()}])
+    middle = declaration('middle', 'on_demand', source={'signal': 'w'},
+                         outputs=[{'signal': 'm', 'columns': _value_columns()}])
+    root = declaration(source={'signal': 'm'})
+    root['trigger'] = trigger
+    return {'signals': [root, middle, helper]}
+
+
+@pytest.mark.parametrize('document', [
+    _weight_root({'event': 'validation_end'}),
+    _weight_root({'event': 'iteration_end'}, act_name='grad_norm', table='raw_scalar_float'),
+    _weight_root({'event': 'phase_end'}, via_helper=True),
+], ids=['validation_end', 'iteration_end_without_phase', 'through_on_demand_signals'])
+def test_worker_rejects_current_reads_of_train_only_rows_outside_train(document):
+    from dmi_megatron_integration.signals.capture import check_train_only_current_reads
+    with pytest.raises(ValueError, match="phase: train"):
+        check_train_only_current_reads(parse_config(document), base_table='raw')
+
+
+def test_worker_accepts_train_rooted_current_reads():
+    from dmi_megatron_integration.signals.capture import check_train_only_current_reads
+    from dmi_megatron_integration.signals.config import load_config
+    check_train_only_current_reads(
+        parse_config(_weight_root({'event': 'iteration_end', 'phase': 'train'}, via_helper=True)),
+        base_table='raw')
+    root = os.path.join(os.path.dirname(__file__), '..', 'examples', 'signals')
+    sys.path.insert(0, root)
+    try:
+        check_train_only_current_reads(load_config(os.path.join(root, 'monitoring.yaml')),
+                                       base_table='dmi_training_tensors')
+    finally:
+        sys.path.remove(root)
+
+
+def test_worker_main_rejects_train_only_reads_before_connecting(tmp_path, monkeypatch):
+    import yaml
+    from dmi_megatron_integration.signals import __main__ as worker_main
+    path = tmp_path / 'bad.yaml'
+    path.write_text(yaml.safe_dump(_weight_root({'event': 'validation_end'}, table='dmi_training_tensors')))
+    monkeypatch.setattr(sys, 'argv', ['worker', str(path), '--run-id', 'r', '--producer-ranks', '0'])
+    import clickhouse_driver
+
+    def no_connection(*args, **kwargs):
+        raise AssertionError('the worker connected before checking its configuration')
+
+    monkeypatch.setattr(clickhouse_driver, 'Client', no_connection)
+    with pytest.raises(ValueError, match='phase: train'):
+        worker_main.main()
+
+
+def test_training_capture_planning_does_not_check_worker_reads():
+    from dmi_megatron_integration.signals.capture import compile_capture_plan
+    plan = compile_capture_plan(_weight_root({'event': 'validation_end'}, table='raw'), base_table='raw')
+    assert 'q-weights' in plan['valid']
