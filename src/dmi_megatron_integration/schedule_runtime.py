@@ -471,6 +471,10 @@ class MegatronScheduleRuntime:
         if self.record_format is not None and not self._full_iteration_capture_active:
             self.record_format.count_records = True
         self._configure_active_metadata_fields()
+        allowed = getattr(self.adaptor, "eager_direct_packed_allowed", None)
+        self.propagator.context.direct_packed_iteration = bool(
+            allowed is not None and not self._full_iteration_capture_active and allowed(self.phase)
+        )
         metadata_preloaded = self._full_iteration_metadata_preloaded
         if metadata_preloaded:
             self.propagator.context.begin_iteration(active_num_microbatches, clear_buffers=False)
@@ -695,6 +699,8 @@ class MegatronScheduleRuntime:
 
     def _clear_transient_schedule_state(self) -> None:
         if self.adaptor is not None:
+            if hasattr(self.adaptor, "set_direct_packed_microbatch"):
+                self.adaptor.set_direct_packed_microbatch(None)
             self.adaptor.clear_current_event()
         self.current_event = None
         self.active = False
@@ -786,13 +792,24 @@ class MegatronScheduleRuntime:
         if not self.active or self.current_event is None:
             return
         event = self.current_event
-        self.propagator.enter_scope(event.direction, event.scope_id, event.microbatch_id)
+        adaptor = self.adaptor
+        allowed = getattr(adaptor, "eager_direct_packed_allowed", None)
+        direct = bool(allowed is not None and allowed(self.phase))
+        context = self.propagator.context
+        context.skip_packed_current_copies = direct
+        try:
+            self.propagator.enter_scope(event.direction, event.scope_id, event.microbatch_id)
+        finally:
+            context.skip_packed_current_copies = False
+        if allowed is not None:
+            adaptor.set_direct_packed_microbatch(event.microbatch_id if direct else None)
         self._set_adaptor_event_if_needed(event)
 
     def end_iteration(self) -> None:
         if not self.active:
             return
         self.propagator.end_iteration()
+        self.propagator.context.direct_packed_iteration = False
         self._clear_transient_schedule_state()
         if not self._full_iteration_capture_active and (
             self.phase != "train" or self._logical_training_iteration_id is None
@@ -868,6 +885,7 @@ class MegatronScheduleRuntime:
                 )
             )
             return
+        packing = self.propagator.context.prepared_packing(event.microbatch_id)
         ctx = MegatronTrainingContext(
             global_batch_id=int(self.global_batch_id),
             microbatch_id=int(event.microbatch_id),
@@ -879,7 +897,7 @@ class MegatronScheduleRuntime:
             dp_rank=int(self.dp_rank),
             shard_rank=int(self.shard_rank),
             token_start=int(self.token_start),
-            _packing=self.propagator.context.prepared_packing(event.microbatch_id),
+            _packing=packing,
         )
         adaptor.set_current_event(ctx)
 
