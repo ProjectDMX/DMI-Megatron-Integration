@@ -63,7 +63,7 @@ def test_training_retry_skipped_update_and_phase_total():
 
 def test_validation_each_batch_and_phase_metadata_include_zero_producer():
     runtime,rows=runtime_with_records()
-    runtime.enter_phase('valid',training_iteration_id_start=600000,global_batch_id_start=101,eval_index=4)
+    runtime.enter_phase('valid',training_iteration_id_start=600000,global_batch_id_start=101)
     runtime.begin_iteration(1,forward_only=True)
     record(runtime.record_format,'valid',101,0)
     runtime.end_iteration()
@@ -71,7 +71,7 @@ def test_validation_each_batch_and_phase_metadata_include_zero_producer():
     runtime.end_iteration()
     runtime.seal_current_phase()
     attempts=[row for layout,row,_ in rows if layout=='iteration_metadata']
-    assert [(r[2],r[3],r[4],r[6],r[7],r[8],r[9]) for r in attempts]==[(101,600000,4,0,1,0,2),(102,600000,4,0,1,0,0)]
+    assert [(r[2],r[3],r[4],r[6],r[7],r[8],r[9]) for r in attempts]==[(101,600000,0,0,1,0,2),(102,600000,0,0,1,0,0)]
     end=[row for layout,row,_ in rows if layout=='phase_metadata' and row[5]=='exit'][0]
     assert end[6:]==(101,103,2)
 
@@ -98,3 +98,34 @@ def test_incomplete_attempt_cannot_publish_phase_complete_marker():
     with pytest.raises(RuntimeError,match='unfinished attempt'):
         runtime.seal_current_phase()
     assert not any(layout=='phase_metadata' and row[5]=='exit' for layout,row,_ in rows)
+
+
+def _eval_pass(runtime, phase, training, start, batches=1):
+    runtime.enter_phase(phase, training_iteration_id_start=training,
+                        training_iteration_id_end=training + 1, global_batch_id_start=start)
+    for _ in range(batches):
+        runtime.begin_iteration(1, forward_only=True)
+        runtime.end_iteration()
+
+
+def test_final_validation_after_last_in_loop_validation_is_a_separate_pass():
+    runtime, rows = runtime_with_records()
+    runtime.enter_phase('train', training_iteration_id_start=1)
+    _eval_pass(runtime, 'valid', 4, 1, batches=2)   # in-loop at the last iteration
+    _eval_pass(runtime, 'valid', 4, 3, batches=2)   # post-training validation
+    _eval_pass(runtime, 'test', 4, 1)
+    runtime.seal_current_phase()
+    exits = [(r[1], r[2], r[3], r[6], r[7]) for layout, r, _ in rows
+             if layout == 'phase_metadata' and r[5] == 'exit' and r[1] != 'train']
+    assert exits == [('valid', 4, 0, 1, 3), ('valid', 4, 1, 3, 5), ('test', 4, 0, 1, 2)]
+
+
+def test_validations_at_different_iterations_keep_index_zero():
+    runtime, rows = runtime_with_records()
+    for training, start in ((2, 1), (4, 2)):
+        runtime.enter_phase('train', training_iteration_id_start=training - 1)
+        _eval_pass(runtime, 'valid', training, start)
+    runtime.seal_current_phase()
+    exits = [(r[2], r[3]) for layout, r, _ in rows
+             if layout == 'phase_metadata' and r[5] == 'exit' and r[1] == 'valid']
+    assert exits == [(2, 0), (4, 0)]

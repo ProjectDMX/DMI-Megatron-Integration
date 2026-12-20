@@ -122,6 +122,8 @@ class MegatronScheduleRuntime:
             "valid": 0,
             "test": 0,
         }
+        # (training iteration, eval_index) of the last pass entered per evaluation phase.
+        self._last_eval_pass: dict[str, tuple[int, int] | None] = {"valid": None, "test": None}
 
     @property
     def current_attempt_id(self) -> int:
@@ -552,7 +554,6 @@ class MegatronScheduleRuntime:
         training_iteration_id_start: int,
         training_iteration_id_end: int | None = None,
         global_batch_id_start: int = 1,
-        eval_index: int = 0,
     ) -> None:
         phase = str(phase)
         if phase not in {"train", "valid", "test"}:
@@ -561,9 +562,13 @@ class MegatronScheduleRuntime:
         if training_iteration_id_end is not None and int(training_iteration_id_end) < training_start:
             raise ValueError("DMI phase ids must be 1-based and monotonic")
         global_start = int(global_batch_id_start)
-        eval_index = int(eval_index)
-        if training_start < 1 or global_start < 1 or eval_index < 0:
+        if training_start < 1 or global_start < 1:
             raise ValueError("DMI phase ids must be 1-based and monotonic")
+        # A second evaluation pass after the same training iteration (the final
+        # validation after the last in-loop one) is numbered as its own pass.
+        last_pass = self._last_eval_pass.get(phase)
+        eval_index = (last_pass[1] + 1
+                      if last_pass is not None and last_pass[0] == training_start else 0)
 
         if self._phase_open:
             if self.phase == phase and self._phase_eval_index == eval_index:
@@ -585,6 +590,8 @@ class MegatronScheduleRuntime:
         self.global_batch_id = global_start
         self._phase_training_iteration_id = training_start
         self._phase_eval_index = eval_index
+        if phase in self._last_eval_pass:
+            self._last_eval_pass[phase] = (training_start, eval_index)
         self._phase_expected_count = 0
         self._phase_global_start = global_start
         self._phase_global_end = global_start
@@ -1443,7 +1450,6 @@ def dmi_enter_phase(
     training_iteration_id_start: int,
     training_iteration_id_end: int | None = None,
     global_batch_id_start: int = 1,
-    eval_index: int = 0,
 ) -> None:
     if _active_runtime is not None:
         _active_runtime.enter_phase(
@@ -1451,7 +1457,6 @@ def dmi_enter_phase(
             training_iteration_id_start=training_iteration_id_start,
             training_iteration_id_end=training_iteration_id_end,
             global_batch_id_start=global_batch_id_start,
-            eval_index=eval_index,
         )
 
 

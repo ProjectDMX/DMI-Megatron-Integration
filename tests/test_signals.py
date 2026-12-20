@@ -307,3 +307,33 @@ def test_select_logical_tensor_column_and_alias(storage):
     rows=storage.read({'from':{'table':'t'},'select':[{'column':'x','as':'hidden'}]},Event('r','validation_end','valid',1),{})
     assert set(rows[0])=={'hidden'}
     torch.testing.assert_close(rows[0].hidden,torch.arange(3))
+
+
+def test_final_validation_after_last_in_loop_validation_is_its_own_event(storage):
+    from types import SimpleNamespace
+    from dmi_megatron_integration.records.format import MegatronRecordFormat
+    from dmi_megatron_integration.schedule_runtime import MegatronScheduleRuntime
+    from tests.test_megatron_schedule_runtime import FakePropagator
+    capture_tables(storage)
+    columns = storage.schema('raw_phase_metadata')
+
+    def submit(layout, row, _types, **_kwargs):
+        if layout == 'phase_metadata':
+            storage._insert('raw_phase_metadata', [dict(zip([n for n, _ in columns], row))], columns)
+
+    runtime = MegatronScheduleRuntime(FakePropagator(), host_engine=SimpleNamespace(submit_record=submit))
+    runtime.record_format = MegatronRecordFormat('raw', producer_rank=0)
+    runtime.producer_rank = 0
+    runtime.adaptor = SimpleNamespace(model_id='r', begin_attempt=lambda **kw: None,
+                                      end_attempt=lambda **kw: None, clear_current_event=lambda: None)
+    for start in (1, 3):  # in-loop validation at the last iteration, then the final one
+        runtime.enter_phase('valid', training_iteration_id_start=4, training_iteration_id_end=5,
+                            global_batch_id_start=start)
+        for _ in range(2):
+            runtime.begin_iteration(1, forward_only=True)
+            runtime.end_iteration()
+    runtime.seal_current_phase()
+    poller = EventPoller(storage, run_id='r', expected_ranks=[0])
+    events = [e for e in poller.candidates() if e.event == 'validation_end']
+    assert [(e.training_iteration, e.eval_index) for e in events] == [(4, 0), (4, 1)]
+    assert [(poller.ready(e).start, poller.ready(e).end) for e in events] == [(1, 3), (3, 5)]
