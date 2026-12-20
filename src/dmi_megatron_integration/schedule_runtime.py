@@ -31,7 +31,11 @@ from .records.format import (
 )
 
 
-_SCHEDULE_RESUME_STATE_VERSION = 1
+_SCHEDULE_RESUME_STATE_VERSION = 2
+_LAST_EVAL_ITERATION_FIELDS = {
+    "valid": "last_validation_training_iteration",
+    "test": "last_test_training_iteration",
+}
 
 
 @dataclass(frozen=True)
@@ -326,6 +330,11 @@ class MegatronScheduleRuntime:
             "next_test_global_batch_id": int(next_batch["test"]),
             "next_validation_eval_index": int(next_eval["valid"]),
             "next_test_eval_index": int(next_eval["test"]),
+            # Training iteration of the last pass per phase (0: none), so a pass
+            # after a resume at that iteration is numbered after it.
+            **{field: (0 if self._last_eval_pass[phase] is None
+                       else int(self._last_eval_pass[phase][0]))
+               for phase, field in _LAST_EVAL_ITERATION_FIELDS.items()},
         }
 
     def load_exact_resume_state_dict(
@@ -342,16 +351,19 @@ class MegatronScheduleRuntime:
             "next_validation_eval_index",
             "next_test_eval_index",
         }
+        version = int(state["schema_version"]) if "schema_version" in state else None
+        if version is not None and version not in (1, _SCHEDULE_RESUME_STATE_VERSION):
+            raise ValueError(
+                "unsupported DMI capture-state version: "
+                f"{state['schema_version']!r}"
+            )
+        if version == _SCHEDULE_RESUME_STATE_VERSION:
+            expected |= set(_LAST_EVAL_ITERATION_FIELDS.values())
         if set(state) != expected:
             missing = sorted(expected - set(state))
             extra = sorted(set(state) - expected)
             raise ValueError(
                 f"DMI capture-state fields mismatch: missing={missing}, extra={extra}"
-            )
-        if int(state["schema_version"]) != _SCHEDULE_RESUME_STATE_VERSION:
-            raise ValueError(
-                "unsupported DMI capture-state version: "
-                f"{state['schema_version']!r}"
             )
         checkpoint_iteration = int(checkpoint_iteration)
         next_training = int(state["next_training_global_batch_id"])
@@ -372,6 +384,19 @@ class MegatronScheduleRuntime:
             raise ValueError("DMI phase-local global batch IDs must be positive")
         if any(value < 0 for value in eval_indices.values()):
             raise ValueError("DMI evaluation indices must be nonnegative")
+        # Version 1 could not be saved at an evaluation iteration: no pass at
+        # the checkpoint iteration.
+        last_eval_pass: dict[str, tuple[int, int] | None] = {"valid": None, "test": None}
+        if version == _SCHEDULE_RESUME_STATE_VERSION:
+            for phase, field in _LAST_EVAL_ITERATION_FIELDS.items():
+                iteration = int(state[field])
+                if not 0 <= iteration <= checkpoint_iteration:
+                    raise ValueError(
+                        f"DMI {field} must be in [0, {checkpoint_iteration}]: {iteration}")
+                if iteration:
+                    if eval_indices[phase] < 1:
+                        raise ValueError(f"DMI {field} names a pass, but no pass was counted")
+                    last_eval_pass[phase] = (iteration, eval_indices[phase] - 1)
         self.global_batch_id = checkpoint_iteration
         self.phase = "train"
         self._phase_open = False
@@ -379,6 +404,7 @@ class MegatronScheduleRuntime:
         self._phase_eval_index = 0
         self._next_phase_global_batch_id = phase_ids
         self._next_eval_index = eval_indices
+        self._last_eval_pass = last_eval_pass
         self._logical_training_iteration_id = None
         self._last_finished_training_id = checkpoint_iteration
         self._iteration_begun_in_phase = False

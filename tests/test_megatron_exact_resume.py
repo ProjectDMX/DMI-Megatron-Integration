@@ -404,6 +404,97 @@ def test_exact_resume_checkpoint_at_an_evaluation_iteration(train_reentered):
     assert restored.global_batch_id == 5
 
 
+def _validate_after_restore(runtime: MegatronScheduleRuntime, iteration: int, state: dict) -> int:
+    runtime.enter_phase(
+        "valid", training_iteration_id_start=iteration,
+        training_iteration_id_end=iteration + 1,
+        global_batch_id_start=int(state["next_validation_global_batch_id"]),
+    )
+    return runtime._phase_eval_index
+
+
+@pytest.mark.parametrize("train_reentered", [True, False],
+                         ids=["save_after_train_reentry", "save_with_valid_open"])
+def test_validation_after_resume_at_the_same_iteration_is_the_next_pass(train_reentered):
+    runtime = MegatronScheduleRuntime(FakePropagator())
+    _train_through(runtime, 4)
+    _validate_one_batch(runtime, 4)
+    if train_reentered:
+        runtime.enter_phase("train", training_iteration_id_start=5, global_batch_id_start=5)
+    state = runtime.exact_resume_state_dict(checkpoint_iteration=4)
+    assert state["schema_version"] == 2
+    assert state["last_validation_training_iteration"] == 4
+    assert state["last_test_training_iteration"] == 0
+
+    restored = MegatronScheduleRuntime(FakePropagator())
+    restored.load_exact_resume_state_dict(state, checkpoint_iteration=4)
+    # The post-training validation after a resume at the last iteration.
+    assert _validate_after_restore(restored, 4, state) == 1
+
+
+def test_validation_after_resume_without_a_pass_at_that_iteration_starts_at_zero():
+    runtime = MegatronScheduleRuntime(FakePropagator())
+    _train_through(runtime, 2)
+    _validate_one_batch(runtime, 2)
+    runtime.enter_phase("train", training_iteration_id_start=3, global_batch_id_start=3)
+    for iteration in (3, 4):
+        runtime.begin_logical_iteration(iteration)
+        runtime.begin_attempt(0)
+        runtime.finish_attempt(1)
+        runtime.finish_logical_iteration()
+    state = runtime.exact_resume_state_dict(checkpoint_iteration=4)
+    assert state["last_validation_training_iteration"] == 2
+    assert state["next_validation_eval_index"] == 1
+
+    restored = MegatronScheduleRuntime(FakePropagator())
+    restored.load_exact_resume_state_dict(state, checkpoint_iteration=4)
+    assert _validate_after_restore(restored, 4, state) == 0
+
+
+def _version_one(state: dict) -> dict:
+    old = {key: value for key, value in state.items()
+           if key not in ("last_validation_training_iteration", "last_test_training_iteration")}
+    old["schema_version"] = 1
+    return old
+
+
+def test_version_one_capture_state_still_loads():
+    # Version 1 could not be saved at an evaluation iteration, so it records no
+    # pass at the checkpoint iteration.
+    runtime = _completed_runtime(4)
+    state = _version_one(runtime.exact_resume_state_dict(checkpoint_iteration=4))
+    restored = MegatronScheduleRuntime(FakePropagator())
+    restored.load_exact_resume_state_dict(state, checkpoint_iteration=4)
+    assert restored.global_batch_id == 4
+    assert _validate_after_restore(restored, 4, state) == 0
+
+
+@pytest.mark.parametrize("change", ["v2_missing", "v1_extra", "version_3",
+                                    "last_after_checkpoint", "last_negative",
+                                    "last_without_pass"])
+def test_capture_state_rejects_inconsistent_fields(change):
+    runtime = MegatronScheduleRuntime(FakePropagator())
+    _train_through(runtime, 4)
+    _validate_one_batch(runtime, 4)
+    state = runtime.exact_resume_state_dict(checkpoint_iteration=4)
+    if change == "v2_missing":
+        state = _version_one(state)
+        state["schema_version"] = 2
+    elif change == "v1_extra":
+        state["schema_version"] = 1
+    elif change == "version_3":
+        state["schema_version"] = 3
+    elif change == "last_after_checkpoint":
+        state["last_validation_training_iteration"] = 5
+    elif change == "last_negative":
+        state["last_test_training_iteration"] = -1
+    else:
+        state["next_validation_eval_index"] = 0
+    with pytest.raises(ValueError):
+        MegatronScheduleRuntime(FakePropagator()).load_exact_resume_state_dict(
+            state, checkpoint_iteration=4)
+
+
 def test_exact_resume_rejects_a_disagreeing_train_boundary():
     runtime = MegatronScheduleRuntime(FakePropagator())
     _train_through(runtime, 4)
