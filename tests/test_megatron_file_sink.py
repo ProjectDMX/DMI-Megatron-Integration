@@ -191,7 +191,8 @@ def test_megatron_file_sink_writes_training_rows(tmp_path):
     assert [row["dataset_id"] for row in rows] == [4, 9]
     assert [row["token_end"] for row in rows] == [14, 12]
     assert rows[0]["phase"] == "train"
-    assert rows[0]["schema_version"] == 2
+    assert rows[0]["schema_version"] == 3
+    assert rows[0]["producer_rank"] == 0
     assert rows[0]["attempt_id"] == 2
     assert rows[0]["invocation_id"] == 3
     assert rows[0]["shape"] == [3]
@@ -645,3 +646,46 @@ def test_megatron_file_sink_rejects_invalid_eval_boundary(tmp_path):
         assert "phase must be valid or test" in str(exc)
     else:
         raise AssertionError("MegatronTestFileSink should reject train eval boundary")
+
+
+@pytest.mark.parametrize("layout,values,cell_types", [
+    ("iteration_metadata", ("model-a", "train", 1, 1, 0, 1, 0, 1, 1, 3),
+     ("string", "string", "int64", "int64", "int32", "int32", "int32", "int32", "int32", "int64")),
+    ("phase_metadata", ("model-a", "valid", 1, 0, 1, "exit", 1, 3, 4),
+     ("string", "string", "int64", "int32", "int32", "string", "int64", "int64", "int64")),
+    ("topology_manifest", ("model-a", "{}"), ("string", "string")),
+])
+def test_megatron_file_sink_writes_host_metadata_rows(tmp_path, layout, values, cell_types):
+    sink = MegatronTestFileSink(tmp_path, rank=1)
+    schema = MegatronRecordFormat("training").schema
+    sink.configure_record_schema(schema)
+    sink.submit_record(layout, values, cell_types, nbytes=8)
+    sink.close()
+    names = [column.name for column in schema.layout(layout).columns]
+    assert _rows(tmp_path / "rank001" / f"{layout}.jsonl") == [dict(zip(names, values))]
+
+
+def test_megatron_file_sink_writes_capture_topology_rows(tmp_path):
+    sink = MegatronTestFileSink(tmp_path, rank=1)
+    sink.configure_record_schema(MegatronRecordFormat("training").schema)
+    layout_json = '[{"producer_rank":1}]'
+    sink.submit_record(
+        "capture_topology",
+        ("model-a", 1, 1, 2, 0, 0, 0, 64, layout_json),
+        ("string", "int32", "int32", "int32", "int32", "int32", "int32", "int64", "string"),
+        nbytes=32 + len(layout_json),
+    )
+    with pytest.raises(ValueError, match="cell types do not match"):
+        sink.submit_record(
+            "capture_topology",
+            ("model-a", 1, 1, 2, 0, 0, 0, 64, layout_json),
+            ("string",) * 9,
+            nbytes=32 + len(layout_json),
+        )
+    sink.close()
+
+    assert _rows(tmp_path / "rank001" / "capture_topology.jsonl") == [{
+        "model_id": "model-a", "producer_rank": 1, "tp_rank": 1, "tp_world_size": 2,
+        "pp_rank": 0, "dp_rank": 0, "cp_rank": 0, "vocab_partition_size": 64,
+        "weight_layout_json": layout_json,
+    }]

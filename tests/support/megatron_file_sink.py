@@ -31,7 +31,7 @@ from dmi_megatron_integration.records.schema import (
 )
 
 
-_METADATA_COLUMNS = TRAINING_ROW_COORDINATE_COLUMN_NAMES
+_METADATA_COLUMNS = TRAINING_ROW_COORDINATE_COLUMN_NAMES + ("producer_rank",)
 
 _DTYPE_NAMES: dict[torch.dtype, str] = {
     torch.float32: "torch.float",
@@ -59,6 +59,12 @@ def _rank_for_path() -> int:
     if "RANK" in os.environ:
         return int(os.environ["RANK"])
     return 0
+
+
+# Host-submitted metadata rows, written to <layout>.jsonl as named columns.
+HOST_METADATA_LAYOUTS = frozenset(
+    ("iteration_metadata", "phase_metadata", "topology_manifest", "capture_topology")
+)
 
 
 class MegatronTestFileSink:
@@ -126,6 +132,9 @@ class MegatronTestFileSink:
         *,
         nbytes: int,
     ) -> None:
+        if str(layout) in HOST_METADATA_LAYOUTS:
+            self._write_host_row(str(layout), values, cell_types)
+            return
         if str(layout) != EVALUATION_BOUNDARY_LAYOUT_NAME:
             raise ValueError(f"unsupported evaluation-boundary file-oracle layout: {layout!r}")
         if int(nbytes) != EVALUATION_BOUNDARY_NBYTES:
@@ -146,6 +155,24 @@ class MegatronTestFileSink:
         }
         self._validate_boundary(row)
         self._append_json(self.eval_phase_boundary_path, row)
+
+    def _write_host_row(
+        self, layout: str, values: Sequence[Any], cell_types: Sequence[str],
+    ) -> None:
+        schema = self._schema
+        if schema is None:
+            raise RuntimeError("file oracle record schema is not configured")
+        columns = schema.layout(layout).columns
+        if tuple(str(item) for item in cell_types) != tuple(
+            column.type.value for column in columns
+        ):
+            raise ValueError(f"{layout} cell types do not match the record schema")
+        if len(values) != len(columns):
+            raise ValueError(f"{layout} row must contain {len(columns)} values")
+        self._append_json(
+            self.rank_dir / f"{layout}.jsonl",
+            {column.name: value for column, value in zip(columns, values)},
+        )
 
     def close(self) -> None:
         if self._closed:
