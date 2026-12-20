@@ -7,7 +7,7 @@
 The integration requires:
 
 - Python `>=3.12,<3.15`
-- DMI `>=1.2.0,<2.0`
+- DMI `>=1.3.0,<2.0`
 - the `third_party/megatron-lm` revision pinned by this repository
 - the Transformer Engine source revision declared by the pinned fork in [`third_party/megatron-lm/pyproject.toml`](../third_party/megatron-lm/pyproject.toml) under `[tool.uv.sources]`
 - PyTorch, Transformer Engine, the CUDA toolkit, cuDNN, NCCL, and the compiler to use a mutually compatible CUDA stack
@@ -90,7 +90,7 @@ Installing Megatron or Transformer Engine does not by itself require rebuilding 
 
 ## Install the integration
 
-Install this integration after DMI. If a compatible DMI package is not already installed, this command resolves the declared requirement `DMI>=1.2.0,<2.0`:
+Install this integration after DMI. If a compatible DMI package is not already installed, this command resolves the declared requirement `DMI>=1.3.0,<2.0`:
 
 ```bash
 python -m pip install -e .
