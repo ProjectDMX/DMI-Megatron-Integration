@@ -2992,6 +2992,18 @@ def setup_megatron_dmi(
             active_input_layout=active_input_layout,
         )
         if cfg.eager_direct_packed_metadata:
+            per_layer_local_graphs = (
+                getattr(args, "cuda_graph_impl", None) == "local"
+                and not any(getattr(scope, "name", scope) == "full_iteration"
+                            for scope in (getattr(args, "cuda_graph_scope", ()) or ()))
+            )
+            if per_layer_local_graphs and not runtime.phase_hook_selections_differ:
+                # Evaluation would replay the training graphs, whose producers read
+                # metadata buffers the direct path never fills.
+                raise ValueError(
+                    "DMI_EAGER_DIRECT_PACKED_METADATA does not support per-layer local "
+                    "CUDA graphs when evaluation uses the training hook selection"
+                )
             adaptor.configure_eager_direct_packed_metadata(True)
             print(f"DMI_EFFECTIVE_EAGER_DIRECT_PACKED_METADATA=1 rank={rank}", flush=True)
         runtime.adaptor = adaptor

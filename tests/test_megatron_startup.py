@@ -262,6 +262,9 @@ class FakeAdaptor:
     def clear_current_iteration(self):
         pass
 
+    def configure_eager_direct_packed_metadata(self, enabled):
+        self.eager_direct_packed_metadata = bool(enabled)
+
 
 class TinyModel(nn.Module):
     pass
@@ -2899,3 +2902,50 @@ def test_excluded_sampled_layer_preserves_te_output_slots_without_sampler():
     assert dispatcher.dmi_source_counts_gpu is None
     assert not hasattr(dispatcher, 'dmi_source_sampling')
     assert not list(layer.children())
+
+
+@pytest.mark.parametrize(
+    "graph_impl,graph_scope,valid_selection,accepted",
+    [
+        ("local", [], None, False),
+        ("local", [], "none", True),
+        ("none", [], None, True),
+        ("local", [SimpleNamespace(name="full_iteration")], None, True),
+    ],
+    ids=["local_graphs_same_selection", "local_graphs_differing_selection",
+         "no_graphs", "full_iteration"],
+)
+def test_direct_packed_metadata_rejects_eval_replay_of_training_graphs(
+    graph_impl, graph_scope, valid_selection, accepted,
+):
+    args = SimpleNamespace(
+        global_batch_size=2, micro_batch_size=1,
+        cuda_graph_impl=graph_impl, cuda_graph_scope=graph_scope,
+    )
+
+    def setup():
+        return setup_megatron_dmi(
+            [TinyModel()],
+            args=args,
+            model_config=SimpleNamespace(num_moe_experts=4),
+            explicit_config=MegatronDMIConfig(
+                enabled=True, model_id="run", dataset_provenance_mode=CONSTANT_PROVENANCE,
+                valid_hook_selection=valid_selection, eager_direct_packed_metadata=True,
+            ),
+            parallel_state_module=FakeParallelState(),
+            dist_module=FakeDist(initialized=False),
+            unwrap_fn=lambda x: x,
+            engine_factory=_fake_engine_factory,
+            adaptor_cls=FakeAdaptor,
+            device="cpu",
+        )
+
+    if not accepted:
+        with pytest.raises(ValueError, match="DMI_EAGER_DIRECT_PACKED_METADATA"):
+            setup()
+        return
+    handle = setup()
+    try:
+        assert FakeAdaptor.instances[-1].eager_direct_packed_metadata is True
+    finally:
+        handle.close()
