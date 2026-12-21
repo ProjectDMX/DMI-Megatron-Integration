@@ -977,13 +977,9 @@ class MegatronScheduleRuntime:
                         "DMI full-iteration capture missing valid-count slot for "
                         f"microbatch {microbatch_id}"
                     )
-                raw_valid_counts = self._full_iteration_capture_valid_counts[microbatch_id]
-                if raw_valid_counts is None:
-                    raise RuntimeError(
-                        "DMI full-iteration capture missing valid counts for "
-                        f"microbatch {microbatch_id}"
-                    )
-                valid_counts = raw_valid_counts
+                # Ranks other than the metadata source have no local counts; they
+                # read the counts propagated before capture, as replay does.
+                valid_counts = self._valid_counts_for_microbatch(microbatch_id)
             adaptor.set_current_event(
                 MegatronTrainingContext(
                     global_batch_id=int(self.global_batch_id),

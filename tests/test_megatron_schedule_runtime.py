@@ -854,6 +854,52 @@ def test_full_iteration_replay_uses_current_counts_and_advances_global_batch():
     assert torch.equal(context.source("valid_count", 1), torch.tensor([4, 3]))
 
 
+class FakeTPBroadcastDist(FakeBroadcastDist):
+    """TP CPU metadata uses blocking broadcasts; receivers get the next payload."""
+
+    def broadcast(self, tensor, src, group=None, async_op=False):
+        self.broadcast_calls.append((tensor, src, group, async_op))
+        if self.payloads:
+            tensor.copy_(self.payloads.pop(0))
+        return FakeWork()
+
+
+def test_full_iteration_capture_uses_counts_received_on_non_source_tp_rank():
+    context = DMIMetadataContext(
+        max_num_microbatches=1,
+        max_batch_size=2,
+        num_scopes=1,
+        device="cpu",
+    )
+    dist = FakeTPBroadcastDist(payloads=([6, 5],))
+    propagator = PerDPCPUMetadataPropagator(
+        context,
+        rank=1,
+        pp_source_rank=0,
+        tp_source_rank=0,
+        pp_cpu_ranks=[0],
+        tp_cpu_ranks=[0, 1],
+        pp_cpu_group=None,
+        tp_cpu_group="tp_cpu",
+        dist_module=dist,
+    )
+    runtime = MegatronScheduleRuntime(propagator)
+    runtime.adaptor = FakeAdaptor()
+    runtime.adaptor.hook_runtime.capture_event_context = True
+
+    # Only the TP source rank reads the batch; this rank has no local counts.
+    runtime.begin_full_iteration_capture([None])
+    runtime.begin_iteration(1)
+    runtime.set_event("fwd", 0, 0)
+    runtime.record_current_microbatch_metadata(None, None, None)
+    runtime.enter_current_scope()
+
+    assert [call[1:3] for call in dist.broadcast_calls] == [(0, "tp_cpu")]
+    assert runtime.adaptor.current_context.valid_counts == (6, 5)
+    runtime.end_iteration()
+    runtime.finish_full_iteration_capture()
+
+
 def test_full_iteration_replay_receives_counts_on_non_source_pp_rank():
     context = DMIMetadataContext(
         max_num_microbatches=2,
