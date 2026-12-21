@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import atexit
+import json
 import os
+import sys
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from functools import partial
 from typing import Any, Mapping
 
 import torch
@@ -16,9 +19,11 @@ from dmi.api.v1 import (
     OutputStorage,
     RecordType,
     TransportType,
+    OutputSizingMode,
 )
 
 from .topology.ep_topology_manifest import (
+    FrozenMegatronEPTopologyManifest,
     MegatronEPTopologyFragment,
     MoELayerFragment,
     assemble_ep_topology_manifest,
@@ -27,14 +32,16 @@ from .topology.ep_topology_manifest import (
 from .adapter import (
     MegatronAdaptor,
     MegatronHookBinding,
-    MegatronRouterWeightBinding,
     MegatronTrainingContext,
 )
-from .hooks.selection import parse_hook_selection
+from .hooks.selection import parse_hook_selection, resolve_phase_hook_selections, hook_enabled_in_phase, HOOK_SELECTION_NAMES
+from .hooks.source_sampling import EP_OUTPUT, ExpertSourceCapture, SourceSampling, read_source_sampling
+from .hooks import tp_complete_output
 from .hooks.megatron_loss_summary import (
     per_sample_loss_from_token_loss,
     per_segment_loss_from_token_loss,
 )
+from .hooks.weight_capture import WEIGHT_NAMES, discover_weight_captures, assign_weight_fragments
 from .hooks.megatron_vocab_logits import (
     vocab_logits_by_sample,
     vocab_logits_topk_by_sample,
@@ -55,12 +62,17 @@ from .hooks.specs import (
     HookLayerPlacement,
     HookInputLayout,
     HookPhase,
+    MegatronDistributedInfo,
     MegatronMetadataField,
     MegatronHookSpec,
     MegatronOutputSpec,
     ShardPolicy,
 )
 from .records.format import MegatronRecordFormat, required_record_metadata_fields
+
+
+def _print_warning(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
 
 
 _TRUE_STRINGS = {"1", "true", "yes", "on"}
@@ -71,6 +83,13 @@ class MegatronDMIConfig:
     enabled: bool = False
     exact_resume: bool = False
     hook_selection: str = "router-summary"
+    train_hook_selection: str | None = None
+    valid_hook_selection: str | None = None
+    test_hook_selection: str | None = None
+    hook_config_path: str | None = None
+    signal_config_path: str | None = None
+    layer_stride: int = 1
+    layer_indices: tuple[int, ...] | None = None
     recompute_hook: str | None = None
     no_recompute_hook: str | None = None
     dataset_provenance_mode: str = "auto"
@@ -83,11 +102,26 @@ class MegatronDMIConfig:
     ring_payload_mb: int = 4096
     ring_pinned_mb: int = 4096
     ring_task_entries: int = 65536
+    recurring_d2h_windows_enabled: bool = False
+    d2h_window_fallback_entry_threshold: int = 1
+    d2h_window_minimum_record_probe_retry_interval_occurrences: int = 4
+    d2h_window_timing_revalidation_retry_interval_occurrences: int = 4
+    d2h_window_capacity_flush_fallback_threshold: int = 3
+    d2h_window_capacity_flush_count_reset_interval_periods: int = 32
+    d2h_window_debug: bool = False
     drain_flush_payload_ratio: float = 0.0
     drain_flush_task_ratio: float = 0.0
     drain_flush_byte_threshold: int = 0
     drain_flush_entry_threshold: int = 0
     drain_flush_timeout_us: int = 0
+    # 0 keeps the native drain poll timeout (RingConfig default, 100 us).
+    drain_poll_timeout_us: int = 0
+    # Producer and P2P copy knobs; None leaves the DMI environment/defaults.
+    producer_large_blocks: int | None = None
+    p2p_copy_threads: int | None = None
+    p2p_copy_parallel_min_bytes: int | None = None
+    # Opt-in: eager non-train packed producers read source metadata directly.
+    eager_direct_packed_metadata: bool = False
     flush_every_n_train_iters: int = 0
     vocab_logits_top_k: int | None = None
     topology_manifest_path: str | None = None
@@ -106,7 +140,7 @@ class MegatronDMIHandle:
         adaptor: MegatronAdaptor,
         current_phase_tensor: torch.Tensor,
         grad_norm_hook: HookPointV1 | None = None,
-        router_weight_bindings: tuple[MegatronRouterWeightBinding, ...] = (),
+        weight_captures: tuple = (),
     ) -> None:
         self.config = config
         self.model_id = model_id
@@ -115,7 +149,7 @@ class MegatronDMIHandle:
         self.adaptor = adaptor
         self.current_phase_tensor = current_phase_tensor
         self.grad_norm_hook = grad_norm_hook
-        self.router_weight_bindings = tuple(router_weight_bindings)
+        self.weight_captures = tuple(weight_captures)
         self.closed = False
 
     def _emit_iteration_values(
@@ -124,6 +158,7 @@ class MegatronDMIHandle:
         global_batch_id: int,
         values: tuple[tuple[HookPointV1, torch.Tensor], ...],
         allow_zero: bool = False,
+        initial: bool = False,
     ) -> None:
         global_batch_id = int(global_batch_id)
         minimum = 0 if allow_zero else 1
@@ -139,7 +174,7 @@ class MegatronDMIHandle:
                 microbatch_id=-1,
                 valid_counts=(),
                 dataset_ids=(),
-                attempt_id=int(self.schedule_runtime.current_attempt_id),
+                attempt_id=(-1 if initial else int(self.schedule_runtime.current_attempt_id)),
                 direction="iter",
                 phase="train",
                 dp_rank=-1,
@@ -156,7 +191,7 @@ class MegatronDMIHandle:
 
     def emit_grad_norm(self, tensor: torch.Tensor, *, training_iteration_id: int) -> None:
         hook = self.grad_norm_hook
-        if hook is None:
+        if hook is None or not hook_enabled_in_phase(hook, "train"):
             return
         self._emit_iteration_values(
             global_batch_id=training_iteration_id,
@@ -166,12 +201,30 @@ class MegatronDMIHandle:
     def emit_router_weights(self, *, model_state_iteration_id: int, allow_zero: bool = False) -> None:
         self._emit_iteration_values(
             global_batch_id=model_state_iteration_id,
-            values=tuple((binding.hook, binding.parameter) for binding in self.router_weight_bindings),
+            values=((c.hook, c.pack()) for c in self.weight_captures
+                    if c.act_name == "router_projection_weight" and hook_enabled_in_phase(c.hook, "train")),
             allow_zero=allow_zero,
+            initial=allow_zero,
         )
 
     def emit_initial_router_weights(self, *, model_state_iteration_id: int) -> None:
         self.emit_router_weights(
+            model_state_iteration_id=model_state_iteration_id,
+            allow_zero=True,
+        )
+
+    def emit_qk_weights(self, *, model_state_iteration_id: int, allow_zero: bool = False) -> None:
+        # Capture assigned Q/K bytes from persistent model-weight storage.
+        self._emit_iteration_values(
+            global_batch_id=model_state_iteration_id,
+            values=((c.hook, c.pack()) for c in self.weight_captures
+                    if c.act_name != "router_projection_weight" and hook_enabled_in_phase(c.hook, "train")),
+            allow_zero=allow_zero,
+            initial=allow_zero,
+        )
+
+    def emit_initial_qk_weights(self, *, model_state_iteration_id: int) -> None:
+        self.emit_qk_weights(
             model_state_iteration_id=model_state_iteration_id,
             allow_zero=True,
         )
@@ -225,6 +278,27 @@ def _env_value(
     return cast(value) if cast is not None else value
 
 
+# Idle bytes the record payload pool retains between records.
+_RECORD_POOL_CAP_BYTES = 2 * 1024 ** 3
+
+_WINDOW_TUNING_OPTIONS = (
+    "fallback_entry_threshold",
+    "minimum_record_probe_retry_interval_occurrences",
+    "timing_revalidation_retry_interval_occurrences",
+    "capacity_flush_fallback_threshold",
+    "capacity_flush_count_reset_interval_periods",
+    "debug",
+)
+
+
+def _explicit_window_options(args: Any, environ: Mapping[str, str]) -> list[str]:
+    """CLI options, then environment variables, set for recurring D2H windows."""
+    names = [f"dmi_d2h_window_{option}" for option in _WINDOW_TUNING_OPTIONS]
+    cli = ["--" + name.replace("_", "-") for name in names
+           if args is not None and getattr(args, name, None) is not None]
+    return cli + [name.upper() for name in names if name.upper() in environ]
+
+
 def resolve_megatron_dmi_config(
     args: Any | None = None,
     *,
@@ -234,14 +308,26 @@ def resolve_megatron_dmi_config(
     """Resolve DMI config with explicit > CLI > environment > default precedence."""
 
     environ = os.environ if environ is None else environ
+    signal_config_path = _env_value(args, "dmi_signal_config", environ, "DMI_SIGNAL_CONFIG", None)
     cli_enabled = getattr(args, "dmi_enable", None) if args is not None else None
     env_enabled = _env_bool(environ, "DMI_ENABLE")
+    cli_windows = getattr(args, "dmi_recurring_d2h_windows", None)
+    cli_window_debug = getattr(args, "dmi_d2h_window_debug", None)
     cfg = MegatronDMIConfig(
         enabled=bool(cli_enabled if cli_enabled is not None else (env_enabled or False)),
         exact_resume=bool(getattr(args, "dmi_exact_resume", False)),
         hook_selection=str(
-            _env_value(args, "dmi_hook_selection", environ, "DMI_HOOK_SELECTION", "router-summary")
+            _env_value(args, "dmi_hook_selection", environ, "DMI_HOOK_SELECTION",
+                       "none" if signal_config_path else "router-summary")
         ),
+        train_hook_selection=getattr(args, "dmi_train_hook_selection", None),
+        valid_hook_selection=getattr(args, "dmi_valid_hook_selection", None),
+        test_hook_selection=getattr(args, "dmi_test_hook_selection", None),
+        hook_config_path=_env_value(args, "dmi_hook_config", environ, "DMI_HOOK_CONFIG", None),
+        signal_config_path=signal_config_path,
+        layer_stride=int(getattr(args, "dmi_layer_stride", 1)),
+        layer_indices=(tuple(args.dmi_layer_indices)
+                       if getattr(args, "dmi_layer_indices", None) is not None else None),
         recompute_hook=_env_value(
             args,
             "dmi_recompute_hook",
@@ -289,6 +375,34 @@ def resolve_megatron_dmi_config(
         ),
         ring_task_entries=int(
             _env_value(args, "dmi_ring_task_entries", environ, "DMI_RING_TASK_ENTRIES", 65536, int)
+        ),
+        recurring_d2h_windows_enabled=bool(
+            cli_windows if cli_windows is not None
+            else (_env_bool(environ, "DMI_RECURRING_D2H_WINDOWS") or False)
+        ),
+        d2h_window_minimum_record_probe_retry_interval_occurrences=_env_value(
+            args, "dmi_d2h_window_minimum_record_probe_retry_interval_occurrences", environ,
+            "DMI_D2H_WINDOW_MINIMUM_RECORD_PROBE_RETRY_INTERVAL_OCCURRENCES", 4, int,
+        ),
+        d2h_window_fallback_entry_threshold=int(_env_value(
+            args, "dmi_d2h_window_fallback_entry_threshold", environ,
+            "DMI_D2H_WINDOW_FALLBACK_ENTRY_THRESHOLD", 1, int,
+        )),
+        d2h_window_timing_revalidation_retry_interval_occurrences=_env_value(
+            args, "dmi_d2h_window_timing_revalidation_retry_interval_occurrences", environ,
+            "DMI_D2H_WINDOW_TIMING_REVALIDATION_RETRY_INTERVAL_OCCURRENCES", 4, int,
+        ),
+        d2h_window_capacity_flush_fallback_threshold=_env_value(
+            args, "dmi_d2h_window_capacity_flush_fallback_threshold", environ,
+            "DMI_D2H_WINDOW_CAPACITY_FLUSH_FALLBACK_THRESHOLD", 3, int,
+        ),
+        d2h_window_capacity_flush_count_reset_interval_periods=_env_value(
+            args, "dmi_d2h_window_capacity_flush_count_reset_interval_periods", environ,
+            "DMI_D2H_WINDOW_CAPACITY_FLUSH_COUNT_RESET_INTERVAL_PERIODS", 32, int,
+        ),
+        d2h_window_debug=bool(
+            cli_window_debug if cli_window_debug is not None
+            else (_env_bool(environ, "DMI_D2H_WINDOW_DEBUG") or False)
         ),
         drain_flush_payload_ratio=float(
             _env_value(
@@ -340,6 +454,22 @@ def resolve_megatron_dmi_config(
                 int,
             )
         ),
+        producer_large_blocks=getattr(args, "dmi_producer_large_blocks", None),
+        p2p_copy_threads=getattr(args, "dmi_p2p_copy_threads", None),
+        p2p_copy_parallel_min_bytes=getattr(args, "dmi_p2p_copy_parallel_min_bytes", None),
+        drain_poll_timeout_us=int(
+            _env_value(
+                args,
+                "dmi_drain_poll_timeout_us",
+                environ,
+                "DMI_DRAIN_POLL_TIMEOUT_US",
+                0,
+                int,
+            )
+        ),
+        eager_direct_packed_metadata=bool(
+            _env_bool(environ, "DMI_EAGER_DIRECT_PACKED_METADATA") or False
+        ),
         flush_every_n_train_iters=int(
             _env_value(
                 args,
@@ -366,7 +496,19 @@ def resolve_megatron_dmi_config(
             None,
         ),
     )
-    return explicit if explicit is not None else cfg
+    cfg = explicit if explicit is not None else cfg
+    if cfg.signal_config_path:
+        from .signals.capture import load_capture_plan, merge_capture_selections
+        plan = load_capture_plan(cfg.signal_config_path, base_table=cfg.clickhouse_table)
+        selections = merge_capture_selections(
+            plan, cfg.hook_selection, train=cfg.train_hook_selection,
+            valid=cfg.valid_hook_selection, test=cfg.test_hook_selection,
+        )
+        cfg = replace(cfg, enabled=True, hook_selection="none",
+                      train_hook_selection=selections['train'],
+                      valid_hook_selection=selections['valid'],
+                      test_hook_selection=selections['test'])
+    return cfg
 
 
 def _dist_ready(dist_module: Any) -> bool:
@@ -538,17 +680,18 @@ def _layer_placement_allows(spec: MegatronHookSpec, rank_ctx: MegatronRankContex
 def _shard_policy_allows(spec: MegatronHookSpec, rank_ctx: MegatronRankContext) -> bool:
     policy = spec.shard_policy
     if policy == ShardPolicy.REPLICATED:
-        return rank_ctx.tp_rank == 0 and rank_ctx.ep_rank == 0 and rank_ctx.cp_rank == 0
+        return rank_ctx.tp_rank == 0 and rank_ctx.cp_rank == 0
     if policy == ShardPolicy.GLOBAL_RANK_SHARDED:
         return True
-    if policy == ShardPolicy.TP_SHARDED:
-        return rank_ctx.ep_rank == 0 and rank_ctx.cp_rank == 0
+    if policy in (ShardPolicy.TP_SHARDED, ShardPolicy.TP_SEQUENCE_SHARDED):
+        # Emit every TP shard; layer placement and DP selection are checked separately.
+        return True
     if policy == ShardPolicy.EP_SHARDED:
         return rank_ctx.tp_rank == 0 and rank_ctx.cp_rank == 0
     if policy == ShardPolicy.CP_SHARDED:
         return rank_ctx.tp_rank == 0 and rank_ctx.ep_rank == 0
     if policy == ShardPolicy.DP_SHARDED:
-        return rank_ctx.tp_rank == 0 and rank_ctx.ep_rank == 0 and rank_ctx.cp_rank == 0
+        return rank_ctx.tp_rank == 0
     raise ValueError(f"Unsupported DMI shard policy: {policy!r}")
 
 
@@ -560,6 +703,26 @@ def _spec_active_on_rank(spec: MegatronHookSpec, rank_ctx: MegatronRankContext) 
 
 def _validate_hook_contract(hook: HookPointV1) -> None:
     spec = _megatron_hook_spec(hook)
+    if spec.shard_policy is ShardPolicy.TP_SEQUENCE_SHARDED:
+        if spec.record_type is not RecordType.PER_SAMPLE or len(spec.outputs) != 1:
+            raise ValueError("TP_SEQUENCE_SHARDED requires one PER_SAMPLE output")
+        output = spec.outputs[0]
+        # Transport sees the result of preprocessing, which may reduce sequence
+        # tokens to a batch-first summary while retaining sequence ownership.
+        if not (
+            (
+                output.transport_type is TransportType.SEQ_PREFIX_PACK
+                and tuple(output.input_shape[:2]) == (DimSpec.SEQ, DimSpec.BATCH)
+            )
+            or (
+                output.transport_type is TransportType.IDENTITY
+                and tuple(output.input_shape[:1]) == (DimSpec.BATCH,)
+            )
+        ):
+            raise ValueError(
+                "TP_SEQUENCE_SHARDED requires [SEQ, BATCH, ...] "
+                "SEQ_PREFIX_PACK input or [BATCH, ...] IDENTITY input"
+            )
     if spec.record_type == RecordType.PER_SAMPLE:
         if hook.hook_phase not in (HookPhase.FWD, HookPhase.BWD):
             raise ValueError("PER_SAMPLE hooks must use FWD or BWD phase")
@@ -571,7 +734,16 @@ def _validate_hook_contract(hook: HookPointV1) -> None:
             raise ValueError("PER_EXECUTION hooks must use FWD or BWD phase")
         if spec.dp_emission != DPEmissionPolicy.ALL_DP_RANKS:
             raise ValueError("PER_EXECUTION hooks must emit on all data-parallel ranks")
-        if any(output.transport_type != TransportType.IDENTITY for output in spec.outputs):
+        if any(output.transport_type != TransportType.IDENTITY and not (
+            output.transport_type is TransportType.SEGMENTED_PACK
+            and output.segment_ranges_from_preprocess
+            and ((output.sizing_mode is OutputSizingMode.RUNTIME_SIZED
+                  and output.eager_nbytes is not None)
+                 or (output.sizing_mode is OutputSizingMode.KNOWN_BEFORE_EXECUTION
+                     and output.output_shape
+                     and all(isinstance(dim, int) and dim > 0 for dim in output.output_shape)
+                     and all(isinstance(dim, int) and dim > 0 for dim in output.input_shape)))
+        ) for output in spec.outputs):
             raise ValueError("PER_EXECUTION hooks initially require IDENTITY transport")
         if spec.binding_metadata_fields:
             raise ValueError("PER_EXECUTION hooks must not require bound metadata")
@@ -580,7 +752,10 @@ def _validate_hook_contract(hook: HookPointV1) -> None:
         raise ValueError(f"Unsupported DMI record type: {spec.record_type!r}")
     if hook.hook_phase is not HookPhase.ITERATION:
         raise ValueError("PER_ITERATION hooks must use ITERATION phase")
-    if spec.dp_emission != DPEmissionPolicy.DP_RANK_0:
+    weight_fragments = (spec.name in WEIGHT_NAMES
+                        and spec.shard_policy is ShardPolicy.GLOBAL_RANK_SHARDED
+                        and spec.dp_emission is DPEmissionPolicy.ALL_DP_RANKS)
+    if spec.dp_emission != DPEmissionPolicy.DP_RANK_0 and not weight_fragments:
         raise ValueError("PER_ITERATION hooks must use DP_RANK_0 emission")
     if spec.shard_policy == ShardPolicy.DP_SHARDED:
         raise NotImplementedError("DP-sharded PER_ITERATION records are not supported")
@@ -710,6 +885,7 @@ def _apply_recompute_hook_policy(
     selected_names: set[str],
     recompute_names_raw: str | None,
     no_recompute_names_raw: str | None,
+    declarations: set[tuple[str, tuple[str, ...], bool]] | None = None,
 ) -> None:
     recompute_names = _parse_hook_policy_list(
         recompute_names_raw,
@@ -733,28 +909,25 @@ def _apply_recompute_hook_policy(
             f"{sorted(missing_selection)}"
         )
 
-    resolved: dict[int, bool] = {}
+    if declarations is None:
+        declarations = {
+            (spec.name, tuple(sorted(spec.enabled_by)), spec.record_type is RecordType.PER_ITERATION)
+            for binding in hooks for spec in [_megatron_hook_spec(binding.hook)]
+        }
     resolved_names: set[str] = set()
-    for binding in hooks:
-        hook = binding.hook
-        spec = _megatron_hook_spec(hook)
-        matched_recompute = set(spec.enabled_by) & set(recompute_names)
-        matched_no_recompute = set(spec.enabled_by) & set(no_recompute_names)
+    for name, aliases, per_iteration in sorted(declarations):
+        matched_recompute = set(aliases) & set(recompute_names)
+        matched_no_recompute = set(aliases) & set(no_recompute_names)
         if matched_recompute and matched_no_recompute:
             raise ValueError(
-                f"DMI hook {spec.name!r} receives conflicting recompute policies"
+                f"DMI hook {name!r} receives conflicting recompute policies"
             )
         if not matched_recompute and not matched_no_recompute:
             continue
-        if spec.record_type is RecordType.PER_ITERATION:
+        if per_iteration:
             raise ValueError(
-                f"DMI recompute policy does not apply to PER_ITERATION hook {spec.name!r}"
+                f"DMI recompute policy does not apply to PER_ITERATION hook {name!r}"
             )
-        suppress = bool(matched_no_recompute)
-        previous = resolved.get(id(hook))
-        if previous is not None and previous != suppress:
-            raise ValueError(f"Conflicting DMI recompute policy for hook {spec.name!r}")
-        resolved[id(hook)] = suppress
         resolved_names.update(matched_recompute)
         resolved_names.update(matched_no_recompute)
 
@@ -765,8 +938,11 @@ def _apply_recompute_hook_policy(
             f"{sorted(unresolved)}"
         )
     for binding in hooks:
-        if id(binding.hook) in resolved:
-            binding.hook.suppress_recompute = resolved[id(binding.hook)]
+        enabled_by = set(_megatron_hook_spec(binding.hook).enabled_by)
+        if enabled_by & set(recompute_names):
+            binding.hook.suppress_recompute = False
+        elif enabled_by & set(no_recompute_names):
+            binding.hook.suppress_recompute = True
 
 
 def _parse_explicit_dataset_provenance_modes(value: str) -> dict[str, str]:
@@ -840,6 +1016,82 @@ def _resolve_dataset_provenance_modes(
     return modes
 
 
+def input_token_ids_by_sample(input_ids: torch.Tensor) -> torch.Tensor:
+    """Return ``[B, S]`` input token IDs as contiguous int32 ``[S, B]``."""
+
+    if input_ids.dim() != 2:
+        raise ValueError(f"Expected input token IDs [B, S], got {tuple(input_ids.shape)}")
+    return input_ids.detach().t().to(torch.int32).contiguous()
+
+
+def _install_input_token_ids_hook(model: Any) -> None:
+    """Record each sample's valid input token IDs on the first pipeline stage."""
+    roots = model if isinstance(model, list) else [model]
+    for root in roots:
+        if not bool(getattr(root, "pre_process", False)):
+            continue
+        existing = getattr(root, "dmi_input_token_ids", None)
+        if existing is not None:
+            if not isinstance(existing, HookPointV1):
+                raise TypeError("model.dmi_input_token_ids exists but is not HookPointV1")
+            continue
+        root.dmi_input_token_ids = _make_hook(
+            MegatronHookSpec(
+                name="input_token_ids",
+                layer_no=-1,
+                outputs=[
+                    MegatronOutputSpec(
+                        name="input_token_ids",
+                        input_shape=[DimSpec.SEQ, DimSpec.BATCH],
+                        output_shape=[DimSpec.ACTUAL_TOKEN_PACKED],
+                        dtype=torch.int32,
+                        transport_type=TransportType.SEQ_PREFIX_PACK,
+                    )
+                ],
+                preprocess=input_token_ids_by_sample,
+                # Token IDs are identical on every TP rank; TP rank 0 records them.
+                shard_policy=ShardPolicy.REPLICATED,
+                layer_placement=HookLayerPlacement.NO_LAYER_FIRST_PP,
+                enabled_by=frozenset({"token-ids"}),
+            ),
+            hook_phase=HookPhase.FWD,
+        )
+
+
+def _install_token_loss_hook(model: Any) -> None:
+    """Record the existing [B, S] cross-entropy output without reducing it."""
+    roots = model if isinstance(model, list) else [model]
+    for root in roots:
+        if not bool(getattr(root, "post_process", False)):
+            continue
+        existing = getattr(root, "dmi_lm_per_token_loss", None)
+        if existing is not None:
+            if not isinstance(existing, HookPointV1):
+                raise TypeError("model.dmi_lm_per_token_loss exists but is not HookPointV1")
+            continue
+        root.dmi_lm_per_token_loss = _make_hook(
+            MegatronHookSpec(
+                name="lm_per_token_loss",
+                layer_no=-1,
+                outputs=[
+                    MegatronOutputSpec(
+                        name="lm_per_token_loss",
+                        input_shape=[DimSpec.BATCH, DimSpec.SEQ],
+                        output_shape=[DimSpec.BATCH, DimSpec.SEQ],
+                        dtype=torch.float32,
+                        transport_type=TransportType.IDENTITY,
+                    )
+                ],
+                # Cross-entropy has already combined the vocabulary shards.
+                shard_policy=ShardPolicy.DP_SHARDED,
+                layer_placement=HookLayerPlacement.NO_LAYER_LAST_PP,
+                enabled_by=frozenset({"token-loss"}),
+                need_token_range=True,
+            ),
+            hook_phase=HookPhase.FWD,
+        )
+
+
 def _install_loss_summary_hook(
     model: Any,
     *,
@@ -911,23 +1163,24 @@ def _install_loss_summary_hook(
                     outputs=outputs,
                     preprocess=preprocess,
                     preprocess_metadata_fields=preprocess_metadata_fields,
-                    shard_policy=ShardPolicy.REPLICATED,
+                    shard_policy=ShardPolicy.DP_SHARDED,
                     layer_placement=HookLayerPlacement.NO_LAYER_LAST_PP,
                     enabled_by=frozenset({"loss-summary"}),
                     need_token_range=False,
                     supported_layouts=supported_layouts,
                 ),
                 hook_phase=HookPhase.FWD,
-                suppress_recompute=False,
             ),
         )
 
 
-def _install_router_summary_hooks(model: Any) -> None:
+def _install_router_summary_hooks(model: Any, capture_layers: tuple[int, ...] | None = None) -> None:
     roots = model if isinstance(model, list) else [model]
     for root in roots:
         for module in root.modules():
             if module.__class__.__name__ != "TopKRouter":
+                continue
+            if not _module_layer_selected(module, capture_layers):
                 continue
             existing = module.dmi_router_probs_mean
             if existing is not None:
@@ -953,7 +1206,7 @@ def _install_router_summary_hooks(model: Any) -> None:
                     preprocess_metadata_fields=frozenset(
                         {MegatronMetadataField.VALID_COUNT}
                     ),
-                    shard_policy=ShardPolicy.REPLICATED,
+                    shard_policy=ShardPolicy.TP_SEQUENCE_SHARDED,
                     enabled_by=frozenset({"router-summary"}),
                 ),
                 hook_phase=HookPhase.FWD,
@@ -962,11 +1215,13 @@ def _install_router_summary_hooks(model: Any) -> None:
             module.dmi_router_probs_mean.valid_count_bwd = torch.empty(0, dtype=torch.int64)
 
 
-def _install_router_logits_hooks(model: Any, *, dtype: torch.dtype) -> None:
+def _install_router_logits_hooks(model: Any, *, dtype: torch.dtype, capture_layers: tuple[int, ...] | None = None) -> None:
     roots = model if isinstance(model, list) else [model]
     for root in roots:
         for module in root.modules():
             if module.__class__.__name__ != "TopKRouter":
+                continue
+            if not _module_layer_selected(module, capture_layers):
                 continue
             existing = module.dmi_router_logits
             if existing is not None:
@@ -983,33 +1238,33 @@ def _install_router_logits_hooks(model: Any, *, dtype: torch.dtype) -> None:
                         MegatronOutputSpec(
                             name="router_logits",
                             input_shape=[
-                                DimSpec.BATCH,
                                 DimSpec.SEQ,
+                                DimSpec.BATCH,
                                 DimSpec.NUM_EXPERTS,
                             ],
                             output_shape=[
-                                DimSpec.BATCH,
-                                DimSpec.SEQ,
+                                DimSpec.ACTUAL_TOKEN_PACKED,
                                 DimSpec.NUM_EXPERTS,
                             ],
                             dtype=dtype,
-                            transport_type=TransportType.IDENTITY,
+                            transport_type=TransportType.SEQ_PREFIX_PACK,
                         )
                     ],
-                    preprocess=module._dmi_router_logits_by_sample,
-                    shard_policy=ShardPolicy.REPLICATED,
+                    preprocess=None,
+                    shard_policy=ShardPolicy.TP_SEQUENCE_SHARDED,
                     enabled_by=frozenset({"router-logits"}),
-                    need_token_range=False,
                 ),
                 hook_phase=HookPhase.FWD,
             )
 
 
-def _install_router_topk_hooks(model: Any, *, dtype: torch.dtype) -> None:
+def _install_router_topk_hooks(model: Any, *, dtype: torch.dtype, selected_outputs: set[str] | None = None, capture_layers: tuple[int, ...] | None = None) -> None:
     roots = model if isinstance(model, list) else [model]
     for root in roots:
         for module in root.modules():
             if module.__class__.__name__ != "TopKRouter":
+                continue
+            if not _module_layer_selected(module, capture_layers):
                 continue
             existing = module.dmi_router_topk
             if existing is not None:
@@ -1019,11 +1274,20 @@ def _install_router_topk_hooks(model: Any, *, dtype: torch.dtype) -> None:
             layer_number = getattr(module, "layer_number", None)
             layer_no = -1 if layer_number is None else int(layer_number) - 1
             top_k = int(module.topk)
+            selected = selected_outputs or {"router_topk_expert_ids", "router_topk_weights"}
+            original_preprocess = module._dmi_router_topk_from_routing
+            def preprocess(*args, _compute=original_preprocess, _selected=selected, **kwargs):
+                values = _compute(*args, **kwargs)
+                outputs = tuple(value for name, value in zip(
+                    ("router_topk_expert_ids", "router_topk_weights"), values
+                ) if name in _selected)
+                # A single physical output is the tensor itself, not a container.
+                return outputs[0] if len(outputs) == 1 else outputs
             module.dmi_router_topk = _make_hook(
                 MegatronHookSpec(
                     name="router_topk",
                     layer_no=layer_no,
-                    outputs=[
+                    outputs=[output for output in [
                         MegatronOutputSpec(
                             name="router_topk_expert_ids",
                             input_shape=[DimSpec.BATCH, DimSpec.SEQ, top_k],
@@ -1038,21 +1302,66 @@ def _install_router_topk_hooks(model: Any, *, dtype: torch.dtype) -> None:
                             dtype=dtype,
                             transport_type=TransportType.IDENTITY,
                         ),
-                    ],
-                    preprocess=module._dmi_router_topk_from_routing,
+                    ] if output.name in selected],
+                    preprocess=preprocess,
                     shard_policy=ShardPolicy.GLOBAL_RANK_SHARDED,
-                    enabled_by=frozenset({"router-topk"}),
+                    enabled_by=frozenset({"router-topk", "router-topk-expert-ids", "router-topk-weights"}),
                     need_token_range=True,
                 ),
                 hook_phase=HookPhase.FWD,
             )
 
 
-def _install_moe_inverse_map_hooks(model: Any) -> None:
+def _install_moe_input_hooks(model: Any, capture_layers: tuple[int, ...] | None = None) -> None:
+    """Capture sequence-sharded MoE inputs before dispatch metadata computation."""
     roots = model if isinstance(model, list) else [model]
     for root in roots:
         for module in root.modules():
             if module.__class__.__name__ != "MoELayer":
+                continue
+            if not _module_layer_selected(module, capture_layers):
+                continue
+            dispatcher = module.token_dispatcher
+            if dispatcher.__class__.__name__ != "MoEAlltoAllTokenDispatcher":
+                raise NotImplementedError(
+                    "DMI moe-input requires Megatron's AlltoAll token dispatcher"
+                )
+            existing = getattr(module, "dmi_moe_input", None)
+            if existing is None:
+                module.add_module(
+                    "dmi_moe_input",
+                    _make_hook(
+                        MegatronHookSpec(
+                            name="moe_input",
+                            layer_no=int(module.layer_number) - 1,
+                            outputs=[
+                                MegatronOutputSpec(
+                                    name="moe_input",
+                                    input_shape=[DimSpec.SEQ, DimSpec.BATCH, DimSpec.HIDDEN],
+                                    output_shape=[DimSpec.ACTUAL_TOKEN_PACKED, DimSpec.HIDDEN],
+                                    dtype=module.config.params_dtype,
+                                    transport_type=TransportType.SEQ_PREFIX_PACK,
+                                )
+                            ],
+                            shard_policy=ShardPolicy.TP_SEQUENCE_SHARDED,
+                            enabled_by=frozenset({"moe-input"}),
+                        ),
+                        hook_phase=HookPhase.FWD,
+                    ),
+                )
+                existing = module.dmi_moe_input
+            elif not isinstance(existing, HookPointV1):
+                raise TypeError("layer.dmi_moe_input exists but is not HookPointV1")
+            dispatcher.dmi_moe_input = existing
+
+
+def _install_moe_inverse_map_hooks(model: Any, capture_layers: tuple[int, ...] | None = None) -> None:
+    roots = model if isinstance(model, list) else [model]
+    for root in roots:
+        for module in root.modules():
+            if module.__class__.__name__ != "MoELayer":
+                continue
+            if not _module_layer_selected(module, capture_layers):
                 continue
             dispatcher = module.token_dispatcher
             if dispatcher.__class__.__name__ != "MoEAlltoAllTokenDispatcher":
@@ -1072,11 +1381,13 @@ def _install_moe_inverse_map_hooks(model: Any) -> None:
                             outputs=[
                                 MegatronOutputSpec(
                                     name="moe_inverse_map",
-                                    # Eager IDENTITY emission obtains shape and bytes from the
-                                    # runtime tensor.  ACTUAL_TOKEN_PACKED is descriptive here;
-                                    # it neither sizes nor validates the eager payload.  This
-                                    # first-milestone hook must remain outside CUDA Graph replay.
+                                    # Fixed source-token count, dropless routing, no padding,
+                                    # unfused permute: the int64 map has source_tokens * topk
+                                    # entries. Routing changes values only. IDENTITY captures
+                                    # concrete shape/bytes; ACTUAL_TOKEN_PACKED is descriptive,
+                                    # not a dynamic-size policy.
                                     input_shape=[DimSpec.ACTUAL_TOKEN_PACKED],
+                                    sizing_mode=OutputSizingMode.KNOWN_BEFORE_EXECUTION,
                                     output_shape=[DimSpec.ACTUAL_TOKEN_PACKED],
                                     dtype=torch.int64,
                                     transport_type=TransportType.IDENTITY,
@@ -1096,11 +1407,43 @@ def _install_moe_inverse_map_hooks(model: Any) -> None:
             dispatcher.dmi_moe_inverse_map = existing
 
 
-def _install_moe_packed_weighted_output_hooks(model: Any) -> None:
+def _configure_virtual_sources(dispatcher: Any, config: Any, virtual_sources: int) -> None:
+    """Enable contiguous-token-shard sampling units per TP source on an EP == 1 dispatcher."""
+    if dispatcher.__class__.__name__ != "MoEAlltoAllTokenDispatcher":
+        raise ValueError("Virtual-source sampling requires the AlltoAll dispatcher")
+    if int(dispatcher.ep_size) != 1:
+        raise ValueError("Virtual-source sampling requires EP == 1; use EP source sampling instead")
+    if (getattr(config, "moe_permute_fusion", False) or dispatcher.drop_and_pad
+            or getattr(config, "moe_router_padding_for_quantization", False)):
+        raise ValueError("Virtual-source sampling requires unfused, dropless, unpadded permutation")
+    dispatcher.dmi_virtual_sources = int(virtual_sources)
+
+
+def _install_moe_packed_weighted_output_hooks(model: Any, source_sampling: SourceSampling | None = None, capture_layers: tuple[int, ...] | None = None) -> None:
     roots = model if isinstance(model, list) else [model]
     for root in roots:
         for module in root.modules():
             if module.__class__.__name__ != "MoELayer":
+                continue
+            dispatcher = module.token_dispatcher
+            # Every layer gets the same unit shape so graph output slots stay uniform.
+            virtual_sources = getattr(source_sampling, "virtual_sources", 1)
+            if source_sampling is not None and virtual_sources > 1:
+                _configure_virtual_sources(dispatcher, module.config, virtual_sources)
+            # TE shares backward buffers between layers with equal differentiable
+            # outputs, including the tuple's non-differentiable slots. Keep those
+            # slots uniform when only some layers sample. These are aliases of
+            # counts Megatron already computes, not sampling/copies on excluded layers.
+            if (source_sampling is not None
+                    and dispatcher.__class__.__name__ == "MoEAlltoAllTokenDispatcher"
+                    and getattr(module.config, "cuda_graph_impl", None) == "transformer_engine"
+                    and any(getattr(scope, "name", scope) == "moe_preprocess"
+                            for scope in (getattr(module.config, "cuda_graph_scope", ()) or ()))):
+                dispatcher.dmi_source_counts_gpu = None
+                dispatcher.dmi_preserve_source_count_graph_outputs = True
+                if "dmi_source_counts_gpu" not in dispatcher.cudagraph_attrs:
+                    dispatcher.cudagraph_attrs.append("dmi_source_counts_gpu")
+            if not _module_layer_selected(module, capture_layers):
                 continue
             existing = module.dmi_moe_packed_weighted_output
             if existing is not None:
@@ -1111,6 +1454,17 @@ def _install_moe_packed_weighted_output_hooks(model: Any) -> None:
                 continue
             layer_number = getattr(module, "layer_number", None)
             layer_no = -1 if layer_number is None else int(layer_number) - 1
+            sampler = None
+            if source_sampling is not None:
+                dispatcher = module.token_dispatcher
+                if dispatcher.__class__.__name__ != "MoEAlltoAllTokenDispatcher":
+                    raise ValueError("EP source sampling requires the AlltoAll dispatcher")
+                sampler = ExpertSourceCapture(source_sampling, dispatcher)
+                dispatcher.dmi_source_sampling = sampler
+                # Retain the live GPU counts across a surrounding preprocess graph.
+                dispatcher.dmi_source_counts_gpu = None
+                if "dmi_source_counts_gpu" not in dispatcher.cudagraph_attrs:
+                    dispatcher.cudagraph_attrs.append("dmi_source_counts_gpu")
             module.dmi_moe_packed_weighted_output = _make_hook(
                 MegatronHookSpec(
                     name="moe_packed_weighted_output",
@@ -1123,29 +1477,53 @@ def _install_moe_packed_weighted_output_hooks(model: Any) -> None:
                             # annotations, not eager sizing or validation inputs.  CUDA Graph
                             # support requires a separate fixed-capacity or dynamic-plan design.
                             input_shape=[DimSpec.ACTUAL_TOKEN_PACKED, DimSpec.HIDDEN],
+                            sizing_mode=OutputSizingMode.RUNTIME_SIZED,
                             output_shape=[DimSpec.ACTUAL_TOKEN_PACKED, DimSpec.HIDDEN],
                             dtype=module.config.params_dtype,
-                            transport_type=TransportType.IDENTITY,
+                            transport_type=(TransportType.SEGMENTED_PACK if sampler else TransportType.IDENTITY),
+                            segment_ranges_from_preprocess=sampler is not None,
+                            eager_nbytes=sampler.output_nbytes if sampler else None,
                         )
                     ],
                     shard_policy=ShardPolicy.GLOBAL_RANK_SHARDED,
                     enabled_by=frozenset({"moe-packed-weighted-output"}),
                     need_token_range=False,
                     record_type=RecordType.PER_EXECUTION,
+                    preprocess=sampler,
                 ),
                 hook_phase=HookPhase.FWD,
             )
+            if sampler is not None:
+                sampler.hook = module.dmi_moe_packed_weighted_output
 
 
-def _install_vocab_logits_hooks(model: Any, *, dtype: torch.dtype) -> None:
+def _install_vocab_logits_hooks(
+    model: Any,
+    *,
+    dtype: torch.dtype,
+    rank: int,
+) -> ShardPolicy | None:
     roots = model if isinstance(model, list) else [model]
+    effective_policy: ShardPolicy | None = None
     for root in roots:
+        root_policy = (
+            ShardPolicy.TP_SHARDED
+            if bool(getattr(root, "parallel_output"))
+            else ShardPolicy.REPLICATED
+        )
+        if effective_policy is not None and root_policy is not effective_policy:
+            raise ValueError("DMI vocab-logits requires one fixed parallel_output layout")
+        effective_policy = root_policy
         if not bool(getattr(root, "post_process", False)):
             continue
         existing = root.dmi_vocab_logits
         if existing is not None:
             if not isinstance(existing, HookPointV1):
                 raise TypeError("model.dmi_vocab_logits exists but is not HookPointV1")
+            if _megatron_hook_spec(existing).shard_policy is not root_policy:
+                raise ValueError(
+                    "existing DMI vocab-logits hook does not match GPTModel.parallel_output"
+                )
             continue
         root.dmi_vocab_logits = _make_hook(
             MegatronHookSpec(
@@ -1161,7 +1539,7 @@ def _install_vocab_logits_hooks(model: Any, *, dtype: torch.dtype) -> None:
                     )
                 ],
                 preprocess=vocab_logits_by_sample,
-                shard_policy=ShardPolicy.REPLICATED,
+                shard_policy=root_policy,
                 layer_placement=HookLayerPlacement.NO_LAYER_LAST_PP,
                 enabled_by=frozenset({"vocab-logits"}),
                 need_token_range=False,
@@ -1171,6 +1549,13 @@ def _install_vocab_logits_hooks(model: Any, *, dtype: torch.dtype) -> None:
             ),
             hook_phase=HookPhase.FWD,
         )
+    if effective_policy is ShardPolicy.REPLICATED and rank == 0:
+        message = (
+            "[DMI] WARNING: vocab-logits uses replicated layout because "
+            "GPTModel.parallel_output=False"
+        )
+        _print_warning(message)
+    return effective_policy
 
 
 def _install_vocab_logits_topk_hooks(
@@ -1178,15 +1563,28 @@ def _install_vocab_logits_topk_hooks(
     *,
     dtype: torch.dtype,
     top_k: int,
-) -> None:
+) -> ShardPolicy | None:
     roots = model if isinstance(model, list) else [model]
+    effective_policy: ShardPolicy | None = None
     for root in roots:
+        root_policy = (
+            ShardPolicy.TP_SHARDED
+            if bool(getattr(root, "parallel_output"))
+            else ShardPolicy.REPLICATED
+        )
+        if effective_policy is not None and root_policy is not effective_policy:
+            raise ValueError("DMI vocab-logits-topk requires one fixed parallel_output layout")
+        effective_policy = root_policy
         if not bool(getattr(root, "post_process", False)):
             continue
         existing = root.dmi_vocab_logits_topk
         if existing is not None:
             if not isinstance(existing, HookPointV1):
                 raise TypeError("model.dmi_vocab_logits_topk exists but is not HookPointV1")
+            if _megatron_hook_spec(existing).shard_policy is not root_policy:
+                raise ValueError(
+                    "existing DMI vocab-logits-topk hook does not match GPTModel.parallel_output"
+                )
             continue
 
         def preprocess(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1213,7 +1611,7 @@ def _install_vocab_logits_topk_hooks(
                     ),
                 ],
                 preprocess=preprocess,
-                shard_policy=ShardPolicy.REPLICATED,
+                shard_policy=root_policy,
                 layer_placement=HookLayerPlacement.NO_LAYER_LAST_PP,
                 enabled_by=frozenset({"vocab-logits-topk"}),
                 need_token_range=False,
@@ -1223,13 +1621,16 @@ def _install_vocab_logits_topk_hooks(
             ),
             hook_phase=HookPhase.FWD,
         )
+    return effective_policy
 
 
-def _install_router_entropy_hooks(model: Any) -> None:
+def _install_router_entropy_hooks(model: Any, capture_layers: tuple[int, ...] | None = None) -> None:
     roots = model if isinstance(model, list) else [model]
     for root in roots:
         for module in root.modules():
             if module.__class__.__name__ != "TopKRouter":
+                continue
+            if not _module_layer_selected(module, capture_layers):
                 continue
             existing = module.dmi_router_token_entropy_mean
             if existing is not None:
@@ -1258,7 +1659,7 @@ def _install_router_entropy_hooks(model: Any) -> None:
                     preprocess_metadata_fields=frozenset(
                         {MegatronMetadataField.VALID_COUNT}
                     ),
-                    shard_policy=ShardPolicy.REPLICATED,
+                    shard_policy=ShardPolicy.TP_SEQUENCE_SHARDED,
                     enabled_by=frozenset({"router-entropy"}),
                     need_token_range=True,
                 ),
@@ -1268,11 +1669,13 @@ def _install_router_entropy_hooks(model: Any) -> None:
             module.dmi_router_token_entropy_mean.valid_count_bwd = torch.empty(0, dtype=torch.int64)
 
 
-def _install_expert_count_hooks(model: Any) -> None:
+def _install_expert_count_hooks(model: Any, capture_layers: tuple[int, ...] | None = None) -> None:
     roots = model if isinstance(model, list) else [model]
     for root in roots:
         for module in root.modules():
             if module.__class__.__name__ != "TopKRouter":
+                continue
+            if not _module_layer_selected(module, capture_layers):
                 continue
             layer_number = getattr(module, "layer_number", None)
             layer_no = -1 if layer_number is None else int(layer_number) - 1
@@ -1294,7 +1697,7 @@ def _install_expert_count_hooks(model: Any) -> None:
                         preprocess_metadata_fields=frozenset(
                             {MegatronMetadataField.VALID_COUNT}
                         ),
-                        shard_policy=ShardPolicy.REPLICATED,
+                        shard_policy=ShardPolicy.TP_SEQUENCE_SHARDED,
                         enabled_by=frozenset({"expert-counts"}),
                         need_token_range=True,
                     ),
@@ -1323,7 +1726,7 @@ def _install_expert_count_hooks(model: Any) -> None:
                         preprocess_metadata_fields=frozenset(
                             {MegatronMetadataField.VALID_COUNT}
                         ),
-                        shard_policy=ShardPolicy.REPLICATED,
+                        shard_policy=ShardPolicy.TP_SEQUENCE_SHARDED,
                         enabled_by=frozenset({"expert-counts"}),
                         need_token_range=True,
                     ),
@@ -1335,11 +1738,13 @@ def _install_expert_count_hooks(model: Any) -> None:
                 raise TypeError("router.dmi_post_drop_token_count exists but is not HookPointV1")
 
 
-def _install_hidden_state_hooks(model: Any) -> None:
+def _install_hidden_state_hooks(model: Any, capture_layers: tuple[int, ...] | None = None) -> None:
     roots = model if isinstance(model, list) else [model]
     for root in roots:
         for module in root.modules():
             if module.__class__.__name__ != "TransformerLayer":
+                continue
+            if not _module_layer_selected(module, capture_layers):
                 continue
             existing = module.dmi_hidden_states
             if existing is not None:
@@ -1360,11 +1765,55 @@ def _install_hidden_state_hooks(model: Any) -> None:
                         )
                     ],
                     preprocess=None,
-                    shard_policy=ShardPolicy.REPLICATED,
+                    shard_policy=ShardPolicy.TP_SEQUENCE_SHARDED,
                     enabled_by=frozenset({"hidden-states"}),
                 ),
                 hook_phase=HookPhase.FWD,
             )
+
+
+def _install_resid_final_hooks(model: Any) -> int:
+    roots = model if isinstance(model, list) else [model]
+    blocks = []
+    for root in roots:
+        for module in root.modules():
+            if module.__class__.__name__ != "TransformerBlock":
+                continue
+            blocks.append(module)
+
+    final_blocks = [block for block in blocks if block.final_layernorm is not None]
+    # A non-last pipeline stage has no final norm, but recompute policy names are
+    # parsed on every rank. Give that stage one placement-disabled HookPoint so
+    # the globally selected name still resolves locally. It is never invoked:
+    # TransformerBlock.forward calls dmi_resid_final only with final_layernorm.
+    targets = final_blocks if final_blocks else blocks[:1]
+    for module in targets:
+        existing = module.dmi_resid_final
+        if existing is not None:
+            if not isinstance(existing, HookPointV1):
+                raise TypeError("block.dmi_resid_final exists but is not HookPointV1")
+            continue
+        module.dmi_resid_final = _make_hook(
+            MegatronHookSpec(
+                name="resid_final",
+                layer_no=-1,
+                outputs=[
+                    MegatronOutputSpec(
+                        name="hook_resid_final",
+                        input_shape=[DimSpec.SEQ, DimSpec.BATCH, DimSpec.HIDDEN],
+                        output_shape=[DimSpec.ACTUAL_TOKEN_PACKED, DimSpec.HIDDEN],
+                        dtype=module.config.params_dtype,
+                        transport_type=TransportType.SEQ_PREFIX_PACK,
+                    )
+                ],
+                preprocess=None,
+                shard_policy=ShardPolicy.TP_SEQUENCE_SHARDED,
+                layer_placement=HookLayerPlacement.NO_LAYER_LAST_PP,
+                enabled_by=frozenset({"resid_final"}),
+            ),
+            hook_phase=HookPhase.FWD,
+        )
+    return len(final_blocks)
 
 
 def _make_grad_norm_hook() -> HookPointV1:
@@ -1423,93 +1872,6 @@ def _make_attempt_status_hook() -> HookPointV1:
     return hook
 
 
-def _router_weight_bindings(
-    model: Any,
-    *,
-    rank_ctx: MegatronRankContext,
-    num_experts: int,
-    hidden_size: int,
-) -> tuple[tuple[MegatronHookBinding, ...], tuple[MegatronRouterWeightBinding, ...]]:
-    discovered: list[tuple[int, torch.nn.Parameter]] = []
-    seen_modules: set[int] = set()
-    for root in _model_roots(model):
-        for module in root.modules():
-            if module.__class__.__name__ != "TopKRouter" or id(module) in seen_modules:
-                continue
-            seen_modules.add(id(module))
-            layer_number = getattr(module, "layer_number", None)
-            if layer_number is None:
-                raise ValueError("DMI router-weight collection requires a global layer number")
-            layer_no = int(layer_number) - 1
-            if layer_no < 0:
-                raise ValueError(f"Invalid DMI router global layer number: {layer_number}")
-            weight = getattr(module, "weight", None)
-            if not isinstance(weight, torch.nn.Parameter):
-                raise TypeError(f"TopKRouter layer {layer_no} weight is not a Parameter")
-            if not weight.is_cuda:
-                raise RuntimeError(f"TopKRouter layer {layer_no} weight must be CUDA-resident")
-            expected_shape = (int(num_experts), int(hidden_size))
-            if tuple(int(x) for x in weight.shape) != expected_shape:
-                raise ValueError(
-                    f"TopKRouter layer {layer_no} weight shape {tuple(weight.shape)} "
-                    f"does not match complete router shape {expected_shape}"
-                )
-            if any(
-                bool(getattr(weight, name, False))
-                for name in ("tensor_model_parallel", "expert_model_parallel", "context_parallel")
-            ):
-                raise NotImplementedError(
-                    f"TopKRouter layer {layer_no} weight is model-parallel sharded"
-                )
-            discovered.append((layer_no, weight))
-
-    layer_nos = [layer_no for layer_no, _ in discovered]
-    if len(layer_nos) != len(set(layer_nos)):
-        raise ValueError(f"Duplicate local TopKRouter layer numbers: {sorted(layer_nos)}")
-
-    hook_bindings: list[MegatronHookBinding] = []
-    parameter_bindings: list[MegatronRouterWeightBinding] = []
-    for layer_no, weight in sorted(discovered):
-        hook = _make_hook(
-            MegatronHookSpec(
-                name="router_projection_weight",
-                layer_no=layer_no,
-                outputs=[
-                    MegatronOutputSpec(
-                        name="router_projection_weight",
-                        input_shape=[int(num_experts), int(hidden_size)],
-                        output_shape=[int(num_experts), int(hidden_size)],
-                        dtype=weight.dtype,
-                        transport_type=TransportType.IDENTITY,
-                        storage=OutputStorage.TENSOR,
-                    )
-                ],
-                shard_policy=ShardPolicy.REPLICATED,
-                layer_placement=HookLayerPlacement.EVERY_LAYER,
-                enabled_by=frozenset({"router-weights"}),
-                need_token_range=False,
-                record_type=RecordType.PER_ITERATION,
-                dp_emission=DPEmissionPolicy.DP_RANK_0,
-            ),
-            hook_phase=HookPhase.ITERATION,
-        )
-        _validate_hook_contract(hook)
-        if not _spec_active_on_rank(_megatron_hook_spec(hook), rank_ctx):
-            hook.enabled = False
-            continue
-        hook_bindings.append(
-            MegatronHookBinding(
-                hook=hook,
-                record_dp_rank=-1,
-                record_shard_rank=0,
-            )
-        )
-        parameter_bindings.append(
-            MegatronRouterWeightBinding(hook=hook, parameter=weight)
-        )
-    return tuple(hook_bindings), tuple(parameter_bindings)
-
-
 def _model_roots(model: Any) -> list[torch.nn.Module]:
     if isinstance(model, torch.nn.Module):
         return [model]
@@ -1525,9 +1887,7 @@ def _collect_selected_hooks(
     model: Any,
     hook_selection: str,
 ) -> list[MegatronHookBinding]:
-    selected = {name.strip() for name in str(hook_selection).split(",")}
-    if "" in selected:
-        raise ValueError(f"Invalid empty DMI hook selection entry: {hook_selection!r}")
+    selected = parse_hook_selection(hook_selection)
     hooks: list[MegatronHookBinding] = []
     roots = _model_roots(model)
     for root_index, root in enumerate(roots):
@@ -1541,6 +1901,126 @@ def _collect_selected_hooks(
             _validate_hook_contract(module)
             hooks.append(MegatronHookBinding(hook=module, scope_id=scope_id))
     return hooks
+
+
+def _resolve_tp_sequence_shard_policies(
+    hooks: list[MegatronHookBinding],
+    *,
+    sequence_parallel_enabled: bool,
+    sequence_length: int,
+    tp_world_size: int,
+    cp_world_size: int,
+    rank: int,
+) -> None:
+    sequence_hooks = [
+        binding.hook
+        for binding in hooks
+        if _megatron_hook_spec(binding.hook).shard_policy
+        is ShardPolicy.TP_SEQUENCE_SHARDED
+    ]
+    if not sequence_hooks:
+        return
+    if cp_world_size != 1:
+        raise NotImplementedError(
+            "DMI TP-sequence-sharded capture requires context-parallel size 1; "
+            f"got {cp_world_size}"
+        )
+    if sequence_parallel_enabled or sequence_length % tp_world_size == 0:
+        return
+
+    names = sorted({_megatron_hook_spec(hook).name for hook in sequence_hooks})
+    for hook in sequence_hooks:
+        hook._dmi_megatron_spec = replace(
+            _megatron_hook_spec(hook),
+            shard_policy=ShardPolicy.REPLICATED,
+        )
+    if rank == 0:
+        message = (
+            f"[DMI] WARNING: {','.join(names)} use replicated layout because "
+            f"sequence length {sequence_length} is not divisible by "
+            f"tensor-model-parallel size {tp_world_size} while sequence "
+            "parallelism is disabled"
+        )
+        _print_warning(message)
+
+
+def _resolve_capture_layers(*, num_layers: int, layer_stride: int,
+                            layer_indices: tuple[int, ...] | None = None) -> tuple[int, ...] | None:
+    """None preserves unrestricted capture, including models without numbered layers."""
+    if layer_stride < 1:
+        raise ValueError("--dmi-layer-stride must be a positive integer")
+    if layer_indices is not None:
+        if layer_stride != 1:
+            raise ValueError("--dmi-layer-indices requires --dmi-layer-stride 1")
+        if (not layer_indices or any(type(i) is not int or i < 0 or i >= num_layers
+                                     for i in layer_indices)
+                or len(set(layer_indices)) != len(layer_indices)):
+            raise ValueError("--dmi-layer-indices requires nonempty unique global indices in [0, num_layers)")
+        return tuple(sorted(layer_indices))
+    return None if layer_stride == 1 else tuple(range(0, num_layers, layer_stride))
+
+
+def _module_layer_selected(module: Any, capture_layers: tuple[int, ...] | None) -> bool:
+    return capture_layers is None or int(getattr(module, "layer_number", 0) or 0) - 1 in capture_layers
+
+
+def _recompute_declarations(model: Any, dist: Any) -> set[tuple[str, tuple[str, ...], bool]]:
+    """Describe unfiltered hooks without installing excluded layer hooks."""
+    declarations = set()
+    builtin_names = {
+        "TransformerLayer": ("hidden-states",),
+        "TopKRouter": ("router-summary", "router-logits", "router-entropy", "expert-counts"),
+        "MoELayer": ("moe-input", "moe-inverse-map", "moe-packed-weighted-output", tp_complete_output.FLAG),
+    }
+    for root in _model_roots(model):
+        for module in root.modules():
+            for name in builtin_names.get(type(module).__name__, ()):
+                declarations.add((name, (name,), False))
+            if type(module).__name__ == "TopKRouter":
+                declarations.add(("router_topk", ("router-topk", "router-topk-expert-ids", "router-topk-weights"), False))
+            if isinstance(module, HookPointV1):
+                spec = _megatron_hook_spec(module)
+                declarations.add((spec.name, tuple(sorted(spec.enabled_by)),
+                                  spec.record_type is RecordType.PER_ITERATION))
+    # These selections always name iteration hooks, regardless of local ownership.
+    for name in ("q-weights", "k-weights", "router-weights", "grad-norm"):
+        declarations.add((name, (name,), True))
+    if _dist_ready(dist):
+        gathered = [None] * dist.get_world_size()
+        dist.all_gather_object(gathered, declarations)
+        declarations = set().union(*gathered)
+    return declarations
+
+
+def _select_hook_layers(
+    hooks: list[MegatronHookBinding], *, num_layers: int, layer_stride: int,
+    layer_indices: tuple[int, ...] | None = None,
+) -> list[MegatronHookBinding]:
+    """Resolve global layer selection before hook binding and graph capture."""
+    selected_layers = _resolve_capture_layers(num_layers=num_layers, layer_stride=layer_stride,
+                                             layer_indices=layer_indices)
+    if selected_layers is None:
+        return hooks
+    selected: list[MegatronHookBinding] = []
+    for binding in hooks:
+        hook = binding.hook
+        spec = _megatron_hook_spec(hook)
+        if spec.layer_placement in (HookLayerPlacement.EVERY_LAYER, HookLayerPlacement.LAYER_SET):
+            selector = selected_layers
+            if spec.layer_placement is HookLayerPlacement.LAYER_SET:
+                existing = {
+                    _resolve_layer_selector(layer, num_layers)
+                    for layer in spec.layer_selector
+                }
+                selector = tuple(layer for layer in selected_layers if layer in existing)
+            if spec.layer_no not in selector:
+                hook.enabled = False
+                continue
+            hook._dmi_megatron_spec = replace(
+                spec, layer_placement=HookLayerPlacement.LAYER_SET, layer_selector=selector,
+            )
+        selected.append(binding)
+    return selected
 
 
 def _active_hooks_for_rank(
@@ -1559,7 +2039,10 @@ def _active_hooks_for_rank(
                 shard_rank = rank_ctx.global_rank
             elif spec.shard_policy == ShardPolicy.GLOBAL_RANK_SHARDED:
                 shard_rank = rank_ctx.global_rank
-            elif spec.shard_policy == ShardPolicy.TP_SHARDED:
+            elif spec.shard_policy in (
+                ShardPolicy.TP_SHARDED,
+                ShardPolicy.TP_SEQUENCE_SHARDED,
+            ):
                 shard_rank = rank_ctx.tp_rank
             elif spec.shard_policy == ShardPolicy.EP_SHARDED:
                 shard_rank = rank_ctx.ep_rank
@@ -1584,7 +2067,6 @@ def _hooks_for_input_layout(
     active_layout: HookInputLayout,
     *,
     rank: int,
-    printer: Any | None,
 ) -> list[MegatronHookBinding]:
     active: list[MegatronHookBinding] = []
     for binding in hooks:
@@ -1599,7 +2081,7 @@ def _hooks_for_input_layout(
                 f"{active_layout.value!r} is not in "
                 f"{sorted(item.value for item in spec.supported_layouts)!r}"
             )
-            (printer or print)(message)
+            _print_warning(message)
     return active
 
 
@@ -1772,6 +2254,7 @@ def _build_engine(
     from dmi.api.v1 import (
         ClickHouseClientConfig,
         DMXHostEngine,
+        RecurringD2HWindowConfig,
         RingConfig,
         StageConfig,
     )
@@ -1786,6 +2269,35 @@ def _build_engine(
     ring_cfg.drain_flush_byte_threshold = int(cfg.drain_flush_byte_threshold)
     ring_cfg.drain_flush_entry_threshold = int(cfg.drain_flush_entry_threshold)
     ring_cfg.drain_flush_timeout_us = int(cfg.drain_flush_timeout_us)
+    if int(cfg.drain_poll_timeout_us) < 0:
+        raise ValueError("DMI drain poll timeout must be non-negative (0 keeps the DMI default)")
+    if int(cfg.drain_poll_timeout_us) > 0:
+        ring_cfg.drain_poll_timeout_us = int(cfg.drain_poll_timeout_us)
+        print(f"DMI_EFFECTIVE_DRAIN_POLL_TIMEOUT_US={ring_cfg.drain_poll_timeout_us} rank={rank}",
+              flush=True)
+    ring_cfg.record_pool_cap_bytes = _RECORD_POOL_CAP_BYTES
+    # Unset (0) copy knobs fall back to DMI's environment variables, then defaults.
+    if cfg.producer_large_blocks is not None:
+        ring_cfg.producer_large_blocks = int(cfg.producer_large_blocks)
+    if cfg.p2p_copy_threads is not None:
+        ring_cfg.record_p2p_copy_threads = int(cfg.p2p_copy_threads)
+    if cfg.p2p_copy_parallel_min_bytes is not None:
+        ring_cfg.record_p2p_copy_parallel_min_bytes = int(cfg.p2p_copy_parallel_min_bytes)
+    window_cfg = RecurringD2HWindowConfig()
+    window_cfg.enabled = cfg.recurring_d2h_windows_enabled
+    window_cfg.fallback_entry_threshold = cfg.d2h_window_fallback_entry_threshold
+    window_cfg.minimum_record_probe_retry_interval_occurrences = (
+        cfg.d2h_window_minimum_record_probe_retry_interval_occurrences
+    )
+    window_cfg.timing_revalidation_retry_interval_occurrences = (
+        cfg.d2h_window_timing_revalidation_retry_interval_occurrences
+    )
+    window_cfg.capacity_flush_fallback_threshold = cfg.d2h_window_capacity_flush_fallback_threshold
+    window_cfg.capacity_flush_count_reset_interval_periods = (
+        cfg.d2h_window_capacity_flush_count_reset_interval_periods
+    )
+    window_cfg.debug_enabled = cfg.d2h_window_debug
+    ring_cfg.recurring_d2h_windows = window_cfg
 
     host_engine = None
     if cfg.db_host:
@@ -1915,7 +2427,9 @@ def _freeze_ep_topology_manifest(
     model_config: Any,
     parallel_state: Any,
     dist_module: Any,
-) -> None:
+    source_sampling: SourceSampling | None = None,
+    tp_complete_metadata: dict | None = None,
+) -> FrozenMegatronEPTopologyManifest:
     if not _dist_ready(dist_module):
         raise RuntimeError("DMI topology manifest requires initialized torch.distributed")
     fragment = _build_ep_topology_fragment(
@@ -1926,6 +2440,12 @@ def _freeze_ep_topology_manifest(
         parallel_state=parallel_state,
         dist_module=dist_module,
     )
+    hook_capture = {EP_OUTPUT: {
+        "source_sampling": source_sampling.to_dict() if source_sampling else None,
+    }}
+    if tp_complete_metadata is not None:
+        hook_capture[tp_complete_output.NAME] = tp_complete_metadata
+    fragment = replace(fragment, hook_capture=hook_capture)
     gathered: list[Any] = [None] * int(dist_module.get_world_size())
     dist_module.all_gather_object(gathered, fragment)
     if any(not isinstance(item, MegatronEPTopologyFragment) for item in gathered):
@@ -1933,6 +2453,7 @@ def _freeze_ep_topology_manifest(
     manifest = assemble_ep_topology_manifest(gathered)
     if int(global_rank) == 0:
         write_ep_topology_manifest(path, manifest)
+    return manifest
 
 
 def setup_megatron_dmi(
@@ -1957,6 +2478,10 @@ def setup_megatron_dmi(
     cfg = resolve_megatron_dmi_config(args, explicit=explicit_config, environ=environ)
     if not cfg.enabled:
         return None
+    if cfg.d2h_window_fallback_entry_threshold < 0:
+        raise ValueError("DMI window fallback entry threshold must be nonnegative")
+    if cfg.layer_stride < 1:
+        raise ValueError("--dmi-layer-stride must be a positive integer")
     if int(cfg.flush_every_n_train_iters) < 0:
         raise ValueError("DMI iteration flush interval must be nonnegative")
 
@@ -1968,17 +2493,98 @@ def setup_megatron_dmi(
         from megatron.core.utils import get_model_config
 
         model_config = get_model_config(model[0] if isinstance(model, list) else model)
-
-    model_id = resolve_model_id(cfg, dist_module=dist_module, environ=environ, printer=printer)
+    capture_layers = _resolve_capture_layers(
+        num_layers=int(getattr(model_config, "num_layers", None) or getattr(args, "num_layers", 0)),
+        layer_stride=cfg.layer_stride, layer_indices=cfg.layer_indices,
+    )
     dist_for_rank = torch.distributed if dist_module is None else dist_module
     rank = int(dist_for_rank.get_rank()) if _dist_ready(dist_for_rank) else 0
+    if explicit_config is None and not cfg.recurring_d2h_windows_enabled:
+        ignored = _explicit_window_options(args, os.environ if environ is None else environ)
+        if ignored and rank == 0:
+            _print_warning(
+                "[DMI] WARNING: recurring D2H window options are ignored because "
+                "recurring D2H windows are off: " + ", ".join(ignored)
+            )
+    if cfg.recurring_d2h_windows_enabled:
+        # Windows act on non-interleaved 1F1B pipeline P2P with PP > 1 and
+        # batch_p2p_sync=False; any other opt-in is turned off with a warning.
+        if int(getattr(args, "pipeline_model_parallel_size", 1)) <= 1:
+            message = "recurring D2H windows require PP > 1; disabling recurring D2H windows"
+        elif getattr(args, "virtual_pipeline_model_parallel_size", None) is not None:
+            message = (
+                "recurring D2H windows support only non-interleaved 1F1B; "
+                "disabling recurring D2H windows for interleaved/VPP"
+            )
+        elif bool(getattr(model_config, "batch_p2p_sync", False)):
+            message = (
+                "recurring D2H windows require Megatron "
+                "batch_p2p_sync=False; disabling recurring D2H windows"
+            )
+        else:
+            message = None
+        if message is not None:
+            if rank == 0:
+                _print_warning("[DMI] WARNING: " + message)
+            cfg = replace(cfg, recurring_d2h_windows_enabled=False)
+
+    model_id = resolve_model_id(cfg, dist_module=dist_module, environ=environ, printer=printer)
     dp_world = _data_parallel_world_size(args, parallel_state_module)
     max_num_microbatches = _max_num_microbatches(args, dp_world)
     max_batch_size = int(getattr(args, "micro_batch_size"))
     scopes = _num_scopes(parallel_state_module)
-    selected_hooks = _selected_hooks(cfg.hook_selection)
+    additional_names = set()
+    for root in _model_roots(model):
+        for module in root.modules():
+            if isinstance(module, HookPointV1):
+                additional_names.update(_megatron_hook_spec(module).enabled_by)
+    requested_names = set().union(*(parse_hook_selection(value) for value in (
+        cfg.hook_selection, cfg.train_hook_selection, cfg.valid_hook_selection,
+        cfg.test_hook_selection) if value is not None))
+    if requested_names - HOOK_SELECTION_NAMES and _dist_ready(dist_for_rank):
+        names_by_rank = [None] * dist_for_rank.get_world_size()
+        dist_for_rank.all_gather_object(names_by_rank, additional_names)
+        additional_names = set().union(*names_by_rank)
+    phase_selections = resolve_phase_hook_selections(
+        cfg.hook_selection, train=cfg.train_hook_selection,
+        valid=cfg.valid_hook_selection, test=cfg.test_hook_selection,
+        additional_names=additional_names,
+    )
+    selected_hooks = set().union(*phase_selections.values())
+    source_sampling = read_source_sampling(
+        cfg.hook_config_path, ep_enabled="moe-packed-weighted-output" in selected_hooks,
+    )
+    tp_world = _parallel_world(
+        parallel_state_module, "get_tensor_model_parallel_world_size"
+    )
+    cp_world = _parallel_world(
+        parallel_state_module, "get_context_parallel_world_size"
+    )
+    if source_sampling is not None:
+        if cp_world != 1:
+            raise ValueError("EP source sampling supports CP=1 only")
+        if (getattr(model_config, "moe_token_dispatcher_type", None) != "alltoall"
+                or getattr(model_config, "moe_permute_fusion", False)
+                or getattr(model_config, "moe_expert_capacity_factor", None) is not None
+                or getattr(model_config, "moe_router_padding_for_quantization", False)
+                or getattr(model_config, "moe_pad_expert_input_to_capacity", False)):
+            raise ValueError("EP source sampling requires dropless, unpadded, non-fused alltoall")
+        source_count = (_parallel_world(parallel_state_module, "get_expert_model_parallel_world_size")
+                        * _parallel_world(parallel_state_module, "get_expert_tensor_parallel_world_size")
+                        * getattr(source_sampling, "virtual_sources", 1))
+        source_sampling.select(source_sampling.iteration_origin, source_count)
+    tp_complete_tokens = None
+    tp_complete_sampling = None
+    if tp_complete_output.FLAG in selected_hooks:
+        tp_complete_sampling = tp_complete_output.read_token_sampling(cfg.hook_config_path)
+        tp_complete_tokens = tp_complete_output.validate_config(
+            args, model_config, tp_world,
+            _parallel_world(parallel_state_module, "get_expert_model_parallel_world_size"),
+            _parallel_world(parallel_state_module, "get_expert_tensor_parallel_world_size"),
+            cp_world, tp_complete_sampling,
+        )
     requires_ep_topology_manifest = bool(
-        {"moe-inverse-map", "moe-packed-weighted-output"} & selected_hooks
+        {"moe-inverse-map", "moe-packed-weighted-output", tp_complete_output.FLAG} & selected_hooks
     )
     if requires_ep_topology_manifest and not cfg.topology_manifest_path:
         raise ValueError(
@@ -1988,23 +2594,19 @@ def setup_megatron_dmi(
     selected_vocab_hooks = selected_hooks & vocab_hook_names
     padded_vocab_size = None
     if selected_vocab_hooks:
-        tp_world = _parallel_world(
-            parallel_state_module, "get_tensor_model_parallel_world_size"
-        )
-        cp_world = _parallel_world(
-            parallel_state_module, "get_context_parallel_world_size"
-        )
-        if tp_world != 1:
-            raise NotImplementedError(
-                "DMI vocab-logits requires tensor-model-parallel size 1; "
-                f"got {tp_world}"
-            )
         if cp_world != 1:
             raise NotImplementedError(
                 "DMI vocab-logits requires context-parallel size 1; "
                 f"got {cp_world}"
             )
         padded_vocab_size = _padded_vocab_size(args)
+    sequence_parallel_enabled = bool(
+        getattr(
+            model_config,
+            "sequence_parallel",
+            getattr(args, "sequence_parallel", False),
+        )
+    )
     top_k = cfg.vocab_logits_top_k
     if "vocab-logits-topk" in selected_hooks:
         if top_k is None:
@@ -2043,22 +2645,26 @@ def setup_megatron_dmi(
         raise NotImplementedError(
             "DMI exact loss-summary materialization currently requires context parallel size 1"
         )
-    if "router-weights" in selected_hooks:
-        router_dp_world = int(
-            parallel_state_module.get_data_parallel_world_size(
-                with_context_parallel=False
-            )
+    if "token-loss" in selected_hooks and int(
+        getattr(args, "context_parallel_size", 1)
+    ) != 1:
+        raise NotImplementedError(
+            "DMI token-loss materialization currently requires context parallel size 1"
         )
-        if router_dp_world != 1:
-            raise NotImplementedError(
-                "DMI router-weights requires data-parallel world size exactly 1; "
-                f"got {router_dp_world}"
-            )
+    if "token-ids" in selected_hooks and int(
+        getattr(args, "context_parallel_size", 1)
+    ) != 1:
+        raise NotImplementedError(
+            "DMI token-ids capture currently requires context parallel size 1"
+        )
+    weight_selections = {"router-weights", "q-weights", "k-weights"} & selected_hooks
+    if weight_selections:
+        weight_names = ",".join(sorted(weight_selections))
         if bool(getattr(args, "reuse_grad_buf_for_mxfp8_param_ag", False)) and bool(
             getattr(args, "overlap_param_gather", False)
         ):
             raise NotImplementedError(
-                "DMI router-weights does not support "
+                f"DMI {weight_names} does not support "
                 "reuse_grad_buf_for_mxfp8_param_ag + overlap_param_gather"
             )
     dims: dict[Any, int] = {DimSpec.BATCH: max_batch_size}
@@ -2070,9 +2676,15 @@ def setup_megatron_dmi(
         "router-weights",
     } & selected_hooks:
         dims[DimSpec.NUM_EXPERTS] = _num_experts(model_config)
-    if {"hidden-states", "router-weights", "moe-packed-weighted-output"} & selected_hooks:
+    if {
+        "hidden-states",
+        "moe-input",
+        "resid_final",
+        "router-weights",
+        "moe-packed-weighted-output",
+    } & selected_hooks:
         dims[DimSpec.HIDDEN] = _hidden_size(model_config)
-    if {"router-logits", "router-topk", "hidden-states"} & selected_hooks:
+    if {"router-logits", "router-topk", "router-topk-expert-ids", "router-topk-weights", "hidden-states", "moe-input", "resid_final", "token-ids"} & selected_hooks:
         dims[DimSpec.SEQ] = _seq_length(args)
     if selected_vocab_hooks:
         dims[DimSpec.SEQ] = _seq_length(args)
@@ -2085,45 +2697,85 @@ def setup_megatron_dmi(
     runtime = None
     try:
         unwrapped = unwrap_fn(model)
+        vocab_logits_policy = None
         if "vocab-logits" in selected_hooks:
-            _install_vocab_logits_hooks(
+            vocab_logits_policy = _install_vocab_logits_hooks(
                 unwrapped,
                 dtype=_vocab_logits_dtype(model_config),
+                rank=rank,
             )
+            if vocab_logits_policy is ShardPolicy.TP_SHARDED:
+                assert padded_vocab_size is not None
+                if int(padded_vocab_size) % tp_world != 0:
+                    raise ValueError(
+                        "DMI TP-sharded vocab-logits requires padded vocabulary "
+                        "size divisible by tensor-model-parallel size: "
+                        f"{padded_vocab_size} % {tp_world} != 0"
+                    )
+                dims[DimSpec.VOCAB] = int(padded_vocab_size) // tp_world
         if "vocab-logits-topk" in selected_hooks:
-            _install_vocab_logits_topk_hooks(
+            vocab_topk_policy = _install_vocab_logits_topk_hooks(
                 unwrapped,
                 dtype=_vocab_logits_dtype(model_config),
                 top_k=int(top_k),
             )
+            if vocab_topk_policy is ShardPolicy.TP_SHARDED:
+                assert padded_vocab_size is not None
+                if int(padded_vocab_size) % tp_world != 0:
+                    raise ValueError(
+                        "DMI TP-sharded vocab-logits-topk requires padded vocabulary "
+                        "size divisible by tensor-model-parallel size: "
+                        f"{padded_vocab_size} % {tp_world} != 0"
+                    )
+                local_vocab_size = int(padded_vocab_size) // tp_world
+                if int(top_k) > local_vocab_size:
+                    raise ValueError(
+                        "DMI vocabulary-logit top-K must satisfy "
+                        f"1 <= K <= local vocabulary size ({local_vocab_size}); got {top_k}"
+                    )
         if "router-logits" in selected_hooks:
             _install_router_logits_hooks(
                 unwrapped,
-                dtype=_router_logits_dtype(model_config),
+                dtype=_router_logits_dtype(model_config), capture_layers=capture_layers,
             )
-        if "router-topk" in selected_hooks:
+        if {"router-topk", "router-topk-expert-ids", "router-topk-weights"} & selected_hooks:
             _install_router_topk_hooks(
                 unwrapped,
-                dtype=_router_logits_dtype(model_config),
+                dtype=_router_logits_dtype(model_config), capture_layers=capture_layers,
+                selected_outputs=(None if "router-topk" in selected_hooks else
+                    {name for flag, name in (("router-topk-expert-ids", "router_topk_expert_ids"),
+                                              ("router-topk-weights", "router_topk_weights")) if flag in selected_hooks}),
             )
+        if "moe-input" in selected_hooks:
+            _install_moe_input_hooks(unwrapped, capture_layers=capture_layers)
         if "moe-inverse-map" in selected_hooks:
-            _install_moe_inverse_map_hooks(unwrapped)
+            _install_moe_inverse_map_hooks(unwrapped, capture_layers=capture_layers)
         if "moe-packed-weighted-output" in selected_hooks:
-            _install_moe_packed_weighted_output_hooks(unwrapped)
+            _install_moe_packed_weighted_output_hooks(unwrapped, source_sampling, capture_layers=capture_layers)
+        if tp_complete_tokens is not None:
+            tp_complete_output.install_hooks(unwrapped, tokens=tp_complete_tokens,
+                sampling=tp_complete_sampling, capture_layers=capture_layers)
         if "router-summary" in selected_hooks:
-            _install_router_summary_hooks(unwrapped)
+            _install_router_summary_hooks(unwrapped, capture_layers=capture_layers)
         if "router-entropy" in selected_hooks:
-            _install_router_entropy_hooks(unwrapped)
+            _install_router_entropy_hooks(unwrapped, capture_layers=capture_layers)
         if "expert-counts" in selected_hooks:
-            _install_expert_count_hooks(unwrapped)
+            _install_expert_count_hooks(unwrapped, capture_layers=capture_layers)
         if "loss-summary" in selected_hooks:
             _install_loss_summary_hook(
                 unwrapped,
                 input_layout=active_input_layout,
                 segment_capacity=segment_capacity,
             )
+        if "token-loss" in selected_hooks:
+            _install_token_loss_hook(unwrapped)
+        if "token-ids" in selected_hooks:
+            _install_input_token_ids_hook(unwrapped)
         if "hidden-states" in selected_hooks:
-            _install_hidden_state_hooks(unwrapped)
+            _install_hidden_state_hooks(unwrapped, capture_layers=capture_layers)
+        resid_final_hook_count = 0
+        if "resid_final" in selected_hooks:
+            resid_final_hook_count = _install_resid_final_hooks(unwrapped)
 
         rank_ctx = _build_rank_context(
             args,
@@ -2131,19 +2783,85 @@ def setup_megatron_dmi(
             parallel_state_module,
             global_rank=rank,
         )
-        selected_model_hooks = _collect_selected_hooks(unwrapped, cfg.hook_selection)
+        world_size = (
+            int(dist_for_rank.get_world_size())
+            if _dist_ready(dist_for_rank)
+            else int(getattr(args, "world_size", 1))
+        )
+        distributed_info = MegatronDistributedInfo(
+            global_rank=rank_ctx.global_rank,
+            world_size=world_size,
+            tp_rank=rank_ctx.tp_rank,
+            tp_world_size=rank_ctx.tp_world_size,
+            pp_rank=rank_ctx.pp_rank,
+            pp_world_size=rank_ctx.pp_world_size,
+            dp_rank=rank_ctx.dp_rank,
+            dp_world_size=rank_ctx.dp_world_size,
+            ep_rank=rank_ctx.ep_rank,
+            ep_world_size=rank_ctx.ep_world_size,
+            cp_rank=rank_ctx.cp_rank,
+            cp_world_size=rank_ctx.cp_world_size,
+            sequence_parallel_enabled=sequence_parallel_enabled,
+        )
+        if (
+            "resid_final" in selected_hooks
+            and rank_ctx.pp_rank == rank_ctx.pp_world_size - 1
+            and resid_final_hook_count == 0
+        ):
+            raise RuntimeError(
+                "DMI resid_final requires a TransformerBlock with final_layernorm "
+                "on the last pipeline stage"
+            )
+        selected_model_hooks = _collect_selected_hooks(unwrapped, ",".join(sorted(selected_hooks)) or "none")
+        selected_model_hooks = _select_hook_layers(
+            selected_model_hooks, num_layers=rank_ctx.num_layers, layer_stride=cfg.layer_stride, layer_indices=cfg.layer_indices,
+        )
+        has_selected_tp_sequence_hook = any(
+            _megatron_hook_spec(binding.hook).shard_policy
+            is ShardPolicy.TP_SEQUENCE_SHARDED
+            for binding in selected_model_hooks
+        )
+        if has_selected_tp_sequence_hook:
+            dims[DimSpec.SEQ] = _seq_length(args)
+            _resolve_tp_sequence_shard_policies(
+                selected_model_hooks,
+                sequence_parallel_enabled=sequence_parallel_enabled,
+                sequence_length=int(dims[DimSpec.SEQ]),
+                tp_world_size=tp_world,
+                cp_world_size=cp_world,
+                rank=rank,
+            )
+        # Megatron resolves --moe-layer-recompute only on the model config.
+        activation_recompute = getattr(model_config, "recompute_granularity", None) is not None
+        if _parse_hook_policy_list(cfg.recompute_hook, option="--dmi-recompute-hook"):
+            if activation_recompute and getattr(args, "cuda_graph_impl", None) == "transformer_engine":
+                # Recompute inside a captured TE backward graph emits nothing.
+                raise ValueError(
+                    "--dmi-recompute-hook is not supported with Transformer Engine CUDA graphs "
+                    "and activation recomputation"
+                )
+            if not activation_recompute and rank == 0:
+                _print_warning(
+                    "[DMI] WARNING: --dmi-recompute-hook has no effect because activation "
+                    "recomputation is off"
+                )
         _apply_recompute_hook_policy(
             selected_model_hooks,
-            selected_names=selected_hooks,
+            selected_names=selected_hooks | (
+                {"router-topk"} if selected_hooks & {
+                    "router-topk-expert-ids", "router-topk-weights"
+                } else set()
+            ),
             recompute_names_raw=cfg.recompute_hook,
             no_recompute_names_raw=cfg.no_recompute_hook,
+            declarations=(_recompute_declarations(unwrapped, dist_for_rank)
+                          if cfg.recompute_hook is not None or cfg.no_recompute_hook is not None else None),
         )
         active_model_hooks = _active_hooks_for_rank(selected_model_hooks, rank_ctx)
         active_model_hooks = _hooks_for_input_layout(
             active_model_hooks,
             active_input_layout,
             rank=rank,
-            printer=printer,
         )
         local_metadata_report = _local_metadata_requirement_report(
             active_model_hooks,
@@ -2194,15 +2912,68 @@ def setup_megatron_dmi(
                     )
                 )
 
-        router_weight_bindings: tuple[MegatronRouterWeightBinding, ...] = ()
-        if "router-weights" in selected_hooks:
-            router_hooks, router_weight_bindings = _router_weight_bindings(
-                unwrapped,
-                rank_ctx=rank_ctx,
-                num_experts=int(dims[DimSpec.NUM_EXPERTS]),
-                hidden_size=int(dims[DimSpec.HIDDEN]),
+        weight_captures = discover_weight_captures(model, rank_ctx, selected_hooks, capture_layers=capture_layers) if weight_selections else []
+        weight_layouts = []
+        if weight_selections:
+            if (max(rank_ctx.tp_world_size, rank_ctx.dp_world_size, rank_ctx.cp_world_size,
+                    rank_ctx.pp_world_size) > 1 and not _dist_ready(dist_for_rank)):
+                raise RuntimeError("Distributed weight capture requires an initialized process group")
+            report = [c.report() for c in weight_captures]
+            reports = [report]
+            if _dist_ready(dist_for_rank):
+                reports = [None] * dist_for_rank.get_world_size()
+                dist_for_rank.all_gather_object(reports, report)
+            weight_layouts = assign_weight_fragments([r for chunk in reports for r in chunk])
+            local_layouts = {(r["layer_no"], r["act_name"]): r for r in weight_layouts
+                             if r["producer_rank"] == rank}
+            for capture in weight_captures:
+                capture.assigned = local_layouts[(capture.layer_no, capture.act_name)]["fragments"]
+                nbytes = sum(length for _, _, length in capture.assigned)
+                hook = _make_hook(MegatronHookSpec(
+                    name=capture.act_name, layer_no=capture.layer_no,
+                    outputs=[MegatronOutputSpec(name=capture.act_name,
+                        input_shape=[nbytes], output_shape=[nbytes], dtype=torch.uint8,
+                        transport_type=TransportType.IDENTITY, storage=OutputStorage.TENSOR)],
+                    shard_policy=ShardPolicy.GLOBAL_RANK_SHARDED,
+                    layer_placement=HookLayerPlacement.EVERY_LAYER,
+                    enabled_by=frozenset({{"query_projection_weight": "q-weights",
+                        "key_projection_weight": "k-weights",
+                        "router_projection_weight": "router-weights"}[capture.act_name]}),
+                    need_token_range=False, record_type=RecordType.PER_ITERATION,
+                    dp_emission=DPEmissionPolicy.ALL_DP_RANKS), hook_phase=HookPhase.ITERATION)
+                _validate_hook_contract(hook)
+                capture.hook = hook
+                iteration_hooks.append(MegatronHookBinding(hook=hook, record_dp_rank=-1,
+                                                          record_shard_rank=rank))
+
+        if capture_layers is not None:
+            iteration_hooks = _select_hook_layers(
+                iteration_hooks, num_layers=rank_ctx.num_layers, layer_stride=cfg.layer_stride, layer_indices=cfg.layer_indices,
             )
-            iteration_hooks.extend(router_hooks)
+
+        for binding in (*active_model_hooks, *iteration_hooks):
+            hook = binding.hook
+            names = set(_megatron_hook_spec(hook).enabled_by)
+            # Metadata hooks with no selection name remain unconditional.
+            hook.megatron_enabled_phases = frozenset(
+                phase for phase, selected in phase_selections.items()
+                if not names or names & selected
+            )
+            if _megatron_hook_spec(hook).name == "router_topk":
+                # The existing multi-output hook has independently selectable
+                # IDs/weights. Filter each output before producer-plan recording.
+                hook.megatron_output_phases = {
+                    output.name: frozenset(phase for phase, selected in phase_selections.items()
+                        if {"router_topk_expert_ids": "router-topk-expert-ids",
+                            "router_topk_weights": "router-topk-weights"}[output.name] in selected)
+                    for output in _megatron_hook_spec(hook).outputs
+                }
+            hook.megatron_distributed_info = distributed_info
+        has_active_tp_sequence_hook = any(
+            _megatron_hook_spec(binding.hook).shard_policy
+            is ShardPolicy.TP_SEQUENCE_SHARDED
+            for binding in active_model_hooks
+        )
 
         metadata_requirements = _resolve_metadata_requirements(
             metadata_reports,
@@ -2214,7 +2985,7 @@ def setup_megatron_dmi(
             segment_capacity=segment_capacity,
         )
 
-        record_format = MegatronRecordFormat(cfg.clickhouse_table)
+        record_format = MegatronRecordFormat(cfg.clickhouse_table, producer_rank=rank)
         engine, host_engine = (
             engine_factory(cfg, model_id, record_format, rank)
             if engine_factory is not None
@@ -2240,7 +3011,37 @@ def setup_megatron_dmi(
                 else "tp-cp-ep-dp-pp"
             ),
             field_specs=field_specs,
+            dims=dims,
+            megatron_distributed_info=distributed_info,
+            tp_sequence_sharded_enabled=has_active_tp_sequence_hook,
             host_engine=host_engine,
+        )
+        if host_engine is not None:
+            # Top-K indices are local to the vocabulary presented to the hook.
+            # K (the captured payload width) cannot recover this partition size.
+            vocab_partition_size = 0
+            for binding in active_model_hooks:
+                spec = _megatron_hook_spec(binding.hook)
+                if spec.name in ("vocab_logits", "vocab_logits_topk"):
+                    vocab_partition_size = int(padded_vocab_size)
+                    if spec.shard_policy is ShardPolicy.TP_SHARDED:
+                        vocab_partition_size //= tp_world
+            weight_layout_json = json.dumps([r for r in weight_layouts
+                if r["producer_rank"] == rank], separators=(",", ":"))
+            host_engine.submit_record(
+                "capture_topology",
+                (model_id, rank, distributed_info.tp_rank, distributed_info.tp_world_size,
+                 distributed_info.pp_rank, distributed_info.dp_rank, distributed_info.cp_rank,
+                 vocab_partition_size, weight_layout_json),
+                ("string", "int32", "int32", "int32", "int32", "int32", "int32", "int64", "string"),
+                nbytes=32 + len(weight_layout_json.encode("utf-8")),
+            )
+        runtime.phase_hook_selections_differ = len(set(phase_selections.values())) > 1
+        runtime.record_format = record_format
+        runtime.producer_rank = rank
+        runtime.configure_d2h_windows(
+            enabled=cfg.recurring_d2h_windows_enabled, debug=cfg.d2h_window_debug,
+            fallback_entry_threshold=cfg.d2h_window_fallback_entry_threshold,
         )
         flush_interval = int(cfg.flush_every_n_train_iters)
         if flush_interval == 0:
@@ -2292,11 +3093,24 @@ def setup_megatron_dmi(
             iteration_hooks=iteration_hooks,
             current_phase_tensor=current_phase_tensor,
             metadata_context=runtime.propagator.context,
-            activation_recompute_enabled=(
-                getattr(args, "recompute_granularity", None) is not None
-            ),
+            activation_recompute_enabled=activation_recompute,
             active_input_layout=active_input_layout,
         )
+        if cfg.eager_direct_packed_metadata:
+            per_layer_local_graphs = (
+                getattr(args, "cuda_graph_impl", None) == "local"
+                and not any(getattr(scope, "name", scope) == "full_iteration"
+                            for scope in (getattr(args, "cuda_graph_scope", ()) or ()))
+            )
+            if per_layer_local_graphs and not runtime.phase_hook_selections_differ:
+                # Evaluation would replay the training graphs, whose producers read
+                # metadata buffers the direct path never fills.
+                raise ValueError(
+                    "DMI_EAGER_DIRECT_PACKED_METADATA does not support per-layer local "
+                    "CUDA graphs when evaluation uses the training hook selection"
+                )
+            adaptor.configure_eager_direct_packed_metadata(True)
+            print(f"DMI_EFFECTIVE_EAGER_DIRECT_PACKED_METADATA=1 rank={rank}", flush=True)
         runtime.adaptor = adaptor
         runtime.dp_rank = _parallel_rank(parallel_state_module, "get_data_parallel_rank")
         runtime.set_attempt_status_hook(attempt_status_hook, device=setup_device)
@@ -2308,11 +3122,11 @@ def setup_megatron_dmi(
             adaptor=adaptor,
             current_phase_tensor=current_phase_tensor,
             grad_norm_hook=grad_norm_hook,
-            router_weight_bindings=router_weight_bindings,
+            weight_captures=tuple(weight_captures),
         )
         if requires_ep_topology_manifest:
             assert cfg.topology_manifest_path is not None
-            _freeze_ep_topology_manifest(
+            manifest = _freeze_ep_topology_manifest(
                 path=cfg.topology_manifest_path,
                 model_id=model_id,
                 global_rank=rank,
@@ -2320,7 +3134,15 @@ def setup_megatron_dmi(
                 model_config=model_config,
                 parallel_state=parallel_state_module,
                 dist_module=dist_for_rank,
+                source_sampling=source_sampling,
+                tp_complete_metadata=(tp_complete_output.capture_metadata(
+                    tp_complete_tokens, tp_complete_sampling)
+                    if tp_complete_tokens is not None else None),
             )
+            if rank == 0 and host_engine is not None:
+                manifest_json = json.dumps(manifest.to_dict())
+                host_engine.submit_record("topology_manifest", (model_id, manifest_json),
+                                          ("string", "string"), nbytes=len(manifest_json.encode("utf-8")))
         setattr(
             args,
             "dmi_required_metadata_fields",

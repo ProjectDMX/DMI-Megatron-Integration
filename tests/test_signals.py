@@ -1,0 +1,704 @@
+"""Signal contract tests; optional real ClickHouse tests run on CPU only."""
+from copy import deepcopy
+from dataclasses import replace
+from types import SimpleNamespace
+import json
+import os
+import subprocess
+import sys
+import uuid
+
+import pytest
+
+from dmi_megatron_integration.signals import parse_config, SignalWorker, Row
+from dmi_megatron_integration.signals.definition import Output
+from dmi_megatron_integration.signals.events import Event, EventPoller, readiness_query, matches
+from dmi_megatron_integration.signals.storage import ClickHouseStorage
+
+CALLS = []
+
+def identity(rows):
+    CALLS.append('identity')
+    return (rows,)
+
+def selected(rows):
+    CALLS.append('selected')
+    return ([{'id':row.id, 'score':row.value * 2} for row in rows],)
+
+def merged(left, right):
+    CALLS.append(('merged', len(left), len(right)))
+    return ([{'id':row.id,'score':row.score + right[0].offset} for row in left], [{'n':len(left)}])
+
+
+def declaration(name='root', event='validation_end', source=None, transform='identity', outputs=None):
+    return dict(name=name, trigger={'event':event}, inputs=[{'from':source or {'table':'data'}, 'select':['*']}], transform=f'tests.test_signals:{transform}', output=outputs or [{'table':'result', 'columns':[{'name':'id','type':'Int64'},{'name':'value','type':'Float64'}]}])
+
+
+def test_forward_reference_and_distinct_namespaces():
+    producer=declaration('producer','on_demand',outputs=[{'signal':'same','columns':[{'name':'id','type':'Int64'},{'name':'value','type':'Float64'}]}])
+    root=declaration(source={'table':'same'})
+    root['inputs'][0]['joins']=[{'type':'inner','from':{'signal':'same','as':'v'},'on':[{'left':'same.id','op':'=','right':'v.id'}]}]
+    registry=parse_config({'signals':[root,producer]})
+    assert registry.outputs['same'][0].name=='producer'
+
+
+@pytest.mark.parametrize('join', [False, True])
+@pytest.mark.parametrize('event', ['iteration_end','validation_end','phase_end'])
+def test_reject_non_on_demand_sources_at_parse(join,event):
+    producer=declaration('producer',event,outputs=[{'signal':'v','columns':[{'name':'id','type':'Int64'}]}])
+    root=declaration(source={'signal':'v'} if not join else None)
+    if join:
+        root['inputs'][0]['joins']=[{'type':'inner','from':{'signal':'v'},'on':[{'left':'data.id','op':'=','right':'v.id'}]}]
+    with pytest.raises(ValueError,match=f'root.*v.*producer.*{event}'):
+        parse_config({'signals':[root,producer]})
+
+
+@pytest.mark.parametrize('source', [{'hook':'router_logits'}, {'table':'a','signal':'b'}, {'signal':'missing'}])
+def test_invalid_sources(source):
+    with pytest.raises(ValueError):
+        parse_config({'signals':[declaration(source=source)]})
+
+
+def test_cycles_and_root_cache_rejected():
+    a=declaration('a','on_demand',{'signal':'v'},outputs=[{'signal':'v','columns':[{'name':'id','type':'Int64'}]}])
+    with pytest.raises(ValueError,match='cycle'):
+        parse_config({'signals':[a]})
+    a=declaration();a['cache']={'mode':'once'}
+    with pytest.raises(ValueError,match='on_demand'):
+        parse_config({'signals':[a]})
+
+
+def test_inclusive_trigger_and_on_demand_is_not_root():
+    event=Event('run','validation_end','valid',600000)
+    assert matches({'event':'validation_end','training_iteration_min':600000},event)
+    assert not matches({'event':'validation_end','training_iteration_min':600001},event)
+    assert not matches({'event':'on_demand'},event)
+    registry=parse_config({'signals':[declaration('d','on_demand')]})
+    with pytest.raises(ValueError,match='cannot be a root'):
+        SignalWorker(registry,None).execute('d',event)
+
+
+def test_config_import_has_no_training_or_gpu_initialization():
+    code='import sys; import dmi_megatron_integration.signals; assert "torch" not in sys.modules; assert "megatron" not in sys.modules'
+    subprocess.run([sys.executable,'-c',code],check=True)
+
+
+@pytest.fixture
+def storage():
+    if os.environ.get('DMI_TEST_CLICKHOUSE')!='1':
+        pytest.skip('Set DMI_TEST_CLICKHOUSE=1 for CPU ClickHouse integration tests')
+    from clickhouse_driver import Client
+    client=Client('localhost')
+    database='dmi_signals_test_'+uuid.uuid4().hex
+    client.execute('CREATE DATABASE '+database)
+    s=ClickHouseStorage(client,database=database,base_table='raw',num_layers=4)
+    try:
+        yield s
+    finally:
+        client.execute('DROP DATABASE '+database+' SYNC')
+        client.disconnect()
+
+
+def seed(storage,name,columns,rows):
+    storage.write(Output('table',name,tuple(columns)),rows)
+
+
+def test_real_queries_virtual_joins_multiple_arguments_outputs_and_reuse(storage):
+    CALLS.clear()
+    seed(storage,'data',[('id','Int64'),('value','Float64')],[{'id':1,'value':2.0},{'id':2,'value':3.0}])
+    seed(storage,'offsets',[('offset','Float64')],[{'offset':10.0}])
+    producer=declaration('p','on_demand',transform='selected',outputs=[{'signal':'data','columns':[{'name':'id','type':'Int64'},{'name':'score','type':'Float64'}]}])
+    root=declaration(transform='merged',outputs=[{'table':'result','columns':[{'name':'id','type':'Int64'},{'name':'score','type':'Float64'}]},{'signal':'summary','columns':[{'name':'n','type':'Int64'}]}])
+    root['inputs']=[{'from':{'table':'data','as':'a'},'joins':[{'type':'inner','from':{'signal':'data','as':'b'},'on':[{'left':'a.id','op':'=','right':'b.id'}]}],'select':[{'column':'a.id','as':'id'},{'column':'b.score','as':'score'}]}, {'from':{'table':'offsets'},'select':['*']}]
+    worker=SignalWorker(parse_config({'signals':[root,producer]}),storage)
+    results=worker.execute('root',Event('run','validation_end','valid',10))
+    assert sorted(results[0],key=lambda row:row.id)==[{'id':1,'score':14.0},{'id':2,'score':16.0}]
+    assert results[1]==[{'n':2}]
+    assert CALLS==['selected',('merged',2,1)]
+    assert storage.client.execute('SELECT count() FROM '+storage.table('result'))==[(2,)]
+    assert storage.client.execute('EXISTS TABLE '+storage.table('summary'))==[(0,)]
+
+
+def test_once_cache_survives_worker_restart_and_empty_results(storage):
+    CALLS.clear()
+    seed(storage,'data',[('id','Int64'),('value','Float64')],[])
+    producer=declaration('p','on_demand',outputs=[{'signal':'v','columns':[{'name':'id','type':'Int64'},{'name':'value','type':'Float64'}]}]);producer['cache']={'mode':'once'}
+    root=declaration(source={'signal':'v'})
+    registry=parse_config({'signals':[root,producer]})
+    e=Event('run','validation_end','valid',600000)
+    SignalWorker(registry,storage).execute('root',e)
+    seed(storage,'data',[('id','Int64'),('value','Float64')],[{'id':1,'value':9.0}])
+    assert SignalWorker(registry,storage).execute('root',Event('run','validation_end','valid',700000))==( [], )
+    assert CALLS==['identity','identity','identity']  # Producer once, root twice.
+    assert [c[0] for c in storage.schema('v_cache_once')]==['run_id','signal_name','id','value']
+    assert SignalWorker(registry,storage).execute('root',Event('other-run','validation_end','valid',700000))[0][0].value==9.0
+
+
+def test_tensor_roundtrip_and_layers_cutoff(storage):
+    import torch
+    seed(storage,'history',[('run_id','String'),('layer_no','Int32'),('training_iteration_id','Int64'),('x','Tensor')],
+         [dict(run_id='r',layer_no=3,training_iteration_id=i,x=torch.tensor([[i]],dtype=torch.bfloat16)) for i in (5,6,7)])
+    rows=storage.read({'from':{'table':'history'},'select':['*'],'scope':{'layers':[-1],'training_iteration':{'through':6}}},Event('r','validation_end','valid',8),{})
+    assert sorted(r.training_iteration_id for r in rows)==[5,6]
+    assert rows[0].x.dtype is torch.bfloat16
+    assert sorted(r.x.item() for r in rows)==[5,6]
+
+
+def capture_tables(storage):
+    from dmi_megatron_integration.records.schema import TRAINING_ROW_COORDINATE_COLUMN_NAMES
+    strings={'model_id','act_name','direction','phase'}
+    coords=[(n,'String' if n in strings else 'Int64') for n in TRAINING_ROW_COORDINATE_COLUMN_NAMES]+[('producer_rank','Int32')]
+    for suffix,values in [('',[('dtype','String'),('shape','Array(Int64)'),('bytes','String')]),('_scalar_float',[('value','Float64')]),('_scalar_int',[('value','Int64')])]:
+        storage.create('raw'+suffix,coords+values)
+    storage.create('raw_iteration_metadata',[('model_id','String'),('phase','String'),('global_batch_id','Int64'),('training_iteration_id','Int64'),('eval_index','Int32'),('producer_rank','Int32'),('attempt_id','Int32'),('status','Int32'),('weights_updated','Int32'),('expected_tensor_count','Int64')])
+    storage.create('raw_phase_metadata',[('model_id','String'),('phase','String'),('training_iteration_id','Int64'),('eval_index','Int32'),('producer_rank','Int32'),('boundary_type','String'),('global_batch_id_start','Int64'),('global_batch_id_end','Int64'),('expected_tensor_count','Int64')])
+    return coords
+
+
+def payload(storage,coords,rank,attempt,batch=1,phase='train',invocation=0):
+    row={n:0 for n,_ in coords}
+    row.update(model_id='r',act_name='x',phase=phase,direction='fwd',global_batch_id=batch,producer_rank=rank,attempt_id=attempt,invocation_id=invocation,dtype='torch.float32',shape=[1],bytes=b'\x00\x00\x00\x00')
+    storage._insert('raw',[row],coords+[('dtype','String'),('shape','Array(Int64)'),('bytes','String')])
+
+
+def iteration_meta(storage,rank,attempt,count,status=1,batch=1,phase='train'):
+    columns=storage.schema('raw_iteration_metadata')
+    values=('r',phase,batch,600000,0,rank,attempt,status,0,count)
+    storage._insert('raw_iteration_metadata',[dict(zip([n for n,_ in columns],values))],columns)
+
+
+def test_iteration_readiness_counts_only_advancing_attempt_and_deduplicates_delivery(storage):
+    coords=capture_tables(storage)
+    e=Event('r','iteration_end','train',600000,1)
+    poll=EventPoller(storage,run_id='r',expected_ranks=[0,1])
+    iteration_meta(storage,0,0,1,status=0);payload(storage,coords,0,0)
+    iteration_meta(storage,0,1,1);iteration_meta(storage,1,1,1)
+    payload(storage,coords,0,1);payload(storage,coords,0,1)
+    assert poll.ready(e) is None
+    payload(storage,coords,1,1)
+    assert poll.ready(e).attempt_id==1
+    iteration_meta(storage,0,1,1)  # Duplicate metadata is harmless.
+    assert poll.ready(e) is not None
+    payload(storage,coords,1,1,invocation=1)  # Excess count is not ready.
+    assert poll.ready(e) is None
+
+
+def test_missing_zero_rank_metadata_and_disagreement(storage):
+    capture_tables(storage)
+    poll=EventPoller(storage,run_id='r',expected_ranks=[0,1])
+    e=Event('r','iteration_end','valid',600000,1)
+    iteration_meta(storage,0,0,0,phase='valid')
+    assert poll.ready(e) is None
+    iteration_meta(storage,1,0,0,phase='valid')
+    assert poll.ready(e) is not None
+    iteration_meta(storage,0,0,1,phase='valid')
+    assert poll.ready(e) is None
+
+
+def test_phase_waits_for_failed_attempts_and_late_earlier_batches(storage):
+    coords=capture_tables(storage)
+    columns=storage.schema('raw_phase_metadata')
+    for rank in (0,1):
+        row=dict(zip([n for n,_ in columns],('r','valid',600000,0,rank,'exit',1,3,3)))
+        storage._insert('raw_phase_metadata',[row,row],columns)
+        payload(storage,coords,rank,0,batch=2,phase='valid')
+        payload(storage,coords,rank,1,batch=1,phase='valid')
+    poll=EventPoller(storage,run_id='r',expected_ranks=[0,1]);e=Event('r','validation_end','valid',600000)
+    assert poll.ready(e) is None
+    payload(storage,coords,0,0,batch=1,phase='valid')
+    assert poll.ready(e) is None
+    payload(storage,coords,1,0,batch=1,phase='valid')
+    assert poll.ready(e).end==3
+
+
+def test_capture_history_cutoff_uses_training_iteration_not_validation_batch(storage):
+    coords=capture_tables(storage)
+    for batch, training in [(101,5),(102,6),(103,7)]:
+        payload(storage,coords,0,0,batch=batch,phase='valid')
+        columns=storage.schema('raw_iteration_metadata')
+        values=('r','valid',batch,training,0,0,0,1,0,1)
+        storage._insert('raw_iteration_metadata',[dict(zip([n for n,_ in columns],values))],columns)
+    result=storage.read({'from':{'table':'raw'},'select':['*'],'scope':{'phase':'valid','training_iteration':{'through':6}}},Event('r','validation_end','valid',9),{})
+    assert sorted(r.global_batch_id for r in result)==[101,102]
+
+
+def test_multiple_virtual_uses_compute_producer_once(storage):
+    CALLS.clear()
+    seed(storage,'data',[('id','Int64'),('value','Float64')],[{'id':1,'value':2.0}])
+    producer=declaration('p','on_demand',outputs=[{'signal':'v','columns':[{'name':'id','type':'Int64'},{'name':'value','type':'Float64'}]}])
+    root=declaration(source={'signal':'v','as':'a'})
+    root['inputs'][0].update(joins=[{'type':'inner','from':{'signal':'v','as':'b'},'on':[{'left':'a.id','op':'=','right':'b.id'}]}],select=[{'column':'a.id','as':'id'},{'column':'b.value','as':'value'}])
+    SignalWorker(parse_config({'signals':[root,producer]}),storage).execute('root',Event('r','validation_end','valid',1))
+    assert CALLS==['identity','identity']
+
+
+def test_production_metadata_schema_matches_clickhouse_readiness(storage):
+    from dmi_megatron_integration.records.schema import build_training_schema
+    schema=build_training_schema('raw')
+    for layout in schema.layouts:
+        columns=[]
+        for col in layout.columns:
+            kind=col.type.value
+            if kind=='tensor':
+                columns.extend([(col.dtype_column,'String'),(col.shape_column,'Array(Int64)'),(col.bytes_column,'String')])
+            else:
+                columns.append((col.name,{'string':'String','int64':'Int64','int32':'Int32','float64':'Float64'}[kind]))
+        storage.create(layout.table,columns)
+    poller=EventPoller(storage,run_id='r',expected_ranks=[0])
+    assert poller.ready(Event('r','iteration_end','train',1,1)) is None
+
+
+def test_cache_keeps_full_output_before_consumer_selection(storage):
+    CALLS.clear()
+    seed(storage,'data',[('id','Int64'),('value','Float64')],[{'id':1,'value':2.0},{'id':2,'value':3.0}])
+    producer=declaration('p','on_demand',outputs=[{'signal':'v','columns':[{'name':'id','type':'Int64'},{'name':'value','type':'Float64'}]}]);producer['cache']={'mode':'once'}
+    one=declaration('one',source={'signal':'v'});one['inputs'][0]['where']={'id':1}
+    two=declaration('two',source={'signal':'v'});two['inputs'][0]['where']={'id':2}
+    registry=parse_config({'signals':[one,two,producer]})
+    event=Event('r','validation_end','valid',1)
+    assert SignalWorker(registry,storage).execute('one',event)[0][0].id==1
+    assert SignalWorker(registry,storage).execute('two',event)[0][0].id==2
+    assert CALLS==['identity','identity','identity']
+
+
+def test_native_sink_metadata_to_worker_readiness(storage):
+    import torch
+    from dmi.api.v1 import ClickHouseClientConfig, DMXHostEngine, StageConfig
+    from dmi_megatron_integration.records.schema import build_training_schema
+    schema=build_training_schema('raw')
+    config=ClickHouseClientConfig();config.host='localhost';config.database=storage.database
+    engine=DMXHostEngine(StageConfig.clickhouse_records(config,schema,parallelism=2))
+    try:
+        engine.start()
+        assert engine.wait_until_ready(10.0)
+        engine.submit_record('iteration_metadata',('r','train',1,1,0,0,0,1,1,1),('string','string','int64','int64','int32','int32','int32','int32','int32','int64'),nbytes=56)
+        assert engine.flush_and_wait(10.0)
+        poller=EventPoller(storage,run_id='r',expected_ranks=[0])
+        event=Event('r','iteration_end','train',1,1)
+        assert poller.ready(event) is None
+        cells=('r','x','fwd','train',1,0,0,0,0,0,0,1,0,0,0,0,torch.ones(1))
+        types=tuple(c.type.value for c in schema.layout('tensor').columns)
+        engine.submit_record('tensor',cells,types,nbytes=4)
+        assert engine.flush_and_wait(10.0)
+        assert poller.ready(event) is not None
+    finally:
+        assert engine.stop(True,10.0)
+
+
+def test_worker_polls_readiness_before_root_and_does_not_relaunch(storage):
+    CALLS.clear()
+    coords=capture_tables(storage)
+    seed(storage,'data',[('id','Int64'),('value','Float64')],[{'id':1,'value':2.0}])
+    root=declaration(event='iteration_end')
+    root['trigger']['phase']='train'
+    worker=SignalWorker(parse_config({'signals':[root]}),storage)
+    poller=EventPoller(storage,run_id='r',expected_ranks=[0])
+    iteration_meta(storage,0,0,1)
+    assert worker.poll_once(poller)==[]
+    assert CALLS==[]
+    payload(storage,coords,0,0)
+    assert len(worker.poll_once(poller))==1
+    assert CALLS==['identity']
+    assert worker.poll_once(poller)==[]
+
+
+def test_select_logical_tensor_column_and_alias(storage):
+    import torch
+    seed(storage,'t',[('x','Tensor')],[{'x':torch.arange(3)}])
+    rows=storage.read({'from':{'table':'t'},'select':[{'column':'x','as':'hidden'}]},Event('r','validation_end','valid',1),{})
+    assert set(rows[0])=={'hidden'}
+    torch.testing.assert_close(rows[0].hidden,torch.arange(3))
+
+
+def test_final_validation_after_last_in_loop_validation_is_its_own_event(storage):
+    from types import SimpleNamespace
+    from dmi_megatron_integration.records.format import MegatronRecordFormat
+    from dmi_megatron_integration.schedule_runtime import MegatronScheduleRuntime
+    from tests.test_megatron_schedule_runtime import FakePropagator
+    capture_tables(storage)
+    columns = storage.schema('raw_phase_metadata')
+
+    def submit(layout, row, _types, **_kwargs):
+        if layout == 'phase_metadata':
+            storage._insert('raw_phase_metadata', [dict(zip([n for n, _ in columns], row))], columns)
+
+    runtime = MegatronScheduleRuntime(FakePropagator(), host_engine=SimpleNamespace(submit_record=submit))
+    runtime.record_format = MegatronRecordFormat('raw', producer_rank=0)
+    runtime.producer_rank = 0
+    runtime.adaptor = SimpleNamespace(model_id='r', begin_attempt=lambda **kw: None,
+                                      end_attempt=lambda **kw: None, clear_current_event=lambda: None)
+    for start in (1, 3):  # in-loop validation at the last iteration, then the final one
+        runtime.enter_phase('valid', training_iteration_id_start=4, training_iteration_id_end=5,
+                            global_batch_id_start=start)
+        for _ in range(2):
+            runtime.begin_iteration(1, forward_only=True)
+            runtime.end_iteration()
+    runtime.seal_current_phase()
+    poller = EventPoller(storage, run_id='r', expected_ranks=[0])
+    events = [e for e in poller.candidates() if e.event == 'validation_end']
+    assert [(e.training_iteration, e.eval_index) for e in events] == [(4, 0), (4, 1)]
+    assert [(poller.ready(e).start, poller.ready(e).end) for e in events] == [(1, 3), (3, 5)]
+
+
+def test_layers_scope_keeps_model_level_rows(storage):
+    seed(storage, 'data', [('layer_no', 'Int64'), ('value', 'Float64')],
+         [{'layer_no': 2, 'value': 2.0}, {'layer_no': 3, 'value': 3.0}, {'layer_no': -1, 'value': -1.0}])
+    event = Event('r', 'validation_end', 'valid', 1)
+
+    def layers(query):
+        return sorted(row.layer_no for row in storage.read(query, event, {}))
+
+    assert layers({'from': {'table': 'data'}, 'select': ['*'], 'scope': {'layers': [-1]}}) == [-1, 3]
+    assert layers({'from': {'table': 'data'}, 'select': ['*'], 'scope': {'layers': [-1]},
+                   'where': {'layer_no': {'ge': 0}}}) == [3]
+
+
+@pytest.mark.parametrize('phase', ['train', 'valid'])
+def test_phase_range_reads_advancing_attempts_only(storage, phase):
+    coords = capture_tables(storage)
+    attempts = {'train': [(1, 0, 1), (2, 0, 0), (2, 1, 1), (3, 0, 1)],
+                'valid': [(1, 0, 1), (2, 0, 1), (3, 0, 1)]}[phase]
+    for batch, attempt, status in attempts:
+        payload(storage, coords, 0, attempt, batch=batch, phase=phase)
+        iteration_meta(storage, 0, attempt, 1, status=status, batch=batch, phase=phase)
+    event = Event('r', 'phase_end' if phase == 'train' else 'validation_end', phase, 3, start=1, end=4)
+    rows = storage.read({'from': {'table': 'raw'}, 'select': ['*'], 'scope': {'event': 'current'}}, event, {})
+    expected = [(b, a) for b, a, status in attempts if status == 1]
+    assert sorted((r.global_batch_id, r.attempt_id) for r in rows) == expected
+
+
+FAIL_ROOT = []
+
+
+def failing_identity(rows):
+    CALLS.append('failing_identity')
+    if FAIL_ROOT:
+        raise RuntimeError('root failed')
+    return (rows,)
+
+
+class _ReadyPoller:
+    def __init__(self, events, run_id='r'):
+        self.run_id = run_id
+        self.events = events
+
+    def candidates(self):
+        return list(self.events)
+
+    def ready(self, event):
+        return replace(event, start=event.training_iteration, end=event.training_iteration + 1)
+
+
+def _value_columns():
+    return [{'name': 'id', 'type': 'Int64'}, {'name': 'value', 'type': 'Float64'}]
+
+
+def _rows(storage, table):
+    if storage.client.execute('EXISTS TABLE ' + storage.table(table)) == [(0,)]:
+        return 0
+    return storage.client.execute('SELECT count() FROM ' + storage.table(table))[0][0]
+
+
+def test_restarted_worker_skips_completed_events(storage):
+    CALLS.clear()
+    seed(storage, 'data', [('id', 'Int64'), ('value', 'Float64')], [{'id': 1, 'value': 2.0}])
+    one = declaration('one', outputs=[{'table': 'one_out', 'columns': _value_columns()}])
+    two = declaration('two', outputs=[{'table': 'two_out', 'columns': _value_columns()}])
+    registry = parse_config({'signals': [one, two]})
+    poller = _ReadyPoller([Event('r', 'validation_end', 'valid', i) for i in (1, 2, 3)])
+    assert len(SignalWorker(registry, storage).poll_once(poller)) == 6
+    assert CALLS == ['identity'] * 6
+    assert SignalWorker(registry, storage).poll_once(poller) == []
+    assert CALLS == ['identity'] * 6
+    assert (_rows(storage, 'one_out'), _rows(storage, 'two_out')) == (3, 3)
+
+
+def test_failing_root_writes_nothing_for_its_event(storage):
+    CALLS.clear()
+    seed(storage, 'data', [('id', 'Int64'), ('value', 'Float64')], [{'id': 1, 'value': 2.0}])
+    upstream = declaration('up', 'on_demand', outputs=[{'table': 'up_out', 'columns': _value_columns()},
+                                                       {'signal': 'v', 'columns': _value_columns()}])
+    upstream['transform'] = 'tests.test_signals:pair'
+    root = declaration(source={'signal': 'v'}, transform='failing_identity',
+                       outputs=[{'table': 'root_out', 'columns': _value_columns()}])
+    registry = parse_config({'signals': [root, upstream]})
+    poller = _ReadyPoller([Event('r', 'validation_end', 'valid', 1)])
+    FAIL_ROOT.append(True)
+    try:
+        with pytest.raises(RuntimeError, match='root failed'):
+            SignalWorker(registry, storage).poll_once(poller)
+    finally:
+        FAIL_ROOT.clear()
+    assert (_rows(storage, 'up_out'), _rows(storage, 'root_out')) == (0, 0)
+    assert _rows(storage, 'raw_signal_complete') == 0
+    assert len(SignalWorker(registry, storage).poll_once(poller)) == 1
+    assert (_rows(storage, 'up_out'), _rows(storage, 'root_out')) == (1, 1)
+
+
+def pair(rows):
+    CALLS.append('pair')
+    return (rows, rows)
+
+
+def test_empty_result_is_recorded_and_not_recomputed(storage):
+    CALLS.clear()
+    seed(storage, 'data', [('id', 'Int64'), ('value', 'Float64')], [])
+    registry = parse_config({'signals': [declaration()]})
+    poller = _ReadyPoller([Event('r', 'validation_end', 'valid', 1)])
+    assert len(SignalWorker(registry, storage).poll_once(poller)) == 1
+    assert SignalWorker(registry, storage).poll_once(poller) == []
+    assert CALLS == ['identity']
+
+
+def test_on_demand_table_output_is_written_once_per_event(storage):
+    CALLS.clear()
+    seed(storage, 'data', [('id', 'Int64'), ('value', 'Float64')], [{'id': 1, 'value': 2.0}])
+    upstream = declaration('up', 'on_demand', transform='pair',
+                           outputs=[{'table': 'up_out', 'columns': _value_columns()},
+                                    {'signal': 'v', 'columns': _value_columns()}])
+    one = declaration('one', source={'signal': 'v'}, outputs=[{'table': 'one_out', 'columns': _value_columns()}])
+    two = declaration('two', source={'signal': 'v'}, outputs=[{'table': 'two_out', 'columns': _value_columns()}])
+    registry = parse_config({'signals': [one, two, upstream]})
+    SignalWorker(registry, storage).poll_once(_ReadyPoller([Event('r', 'validation_end', 'valid', 1)]))
+    assert CALLS.count('pair') == 1
+    assert (_rows(storage, 'up_out'), _rows(storage, 'one_out'), _rows(storage, 'two_out')) == (1, 1, 1)
+
+
+def test_cache_marker_is_not_written_for_a_failing_event(storage):
+    CALLS.clear()
+    seed(storage, 'data', [('id', 'Int64'), ('value', 'Float64')], [{'id': 1, 'value': 2.0}])
+    upstream = declaration('up', 'on_demand', transform='pair',
+                           outputs=[{'table': 'up_out', 'columns': _value_columns()},
+                                    {'signal': 'v', 'columns': _value_columns()}])
+    upstream['cache'] = {'mode': 'once'}
+    root = declaration(source={'signal': 'v'}, transform='failing_identity',
+                       outputs=[{'table': 'root_out', 'columns': _value_columns()}])
+    registry = parse_config({'signals': [root, upstream]})
+    poller = _ReadyPoller([Event('r', 'validation_end', 'valid', 1)])
+    FAIL_ROOT.append(True)
+    try:
+        with pytest.raises(RuntimeError, match='root failed'):
+            SignalWorker(registry, storage).poll_once(poller)
+    finally:
+        FAIL_ROOT.clear()
+    assert _rows(storage, 'up_out') == 0
+    assert _rows(storage, 'raw_signal_cache_once_complete') == 0
+    SignalWorker(registry, storage).poll_once(poller)
+    assert (_rows(storage, 'up_out'), _rows(storage, 'root_out')) == (1, 1)
+
+
+def test_completion_rows_are_per_run(storage):
+    CALLS.clear()
+    seed(storage, 'data', [('id', 'Int64'), ('value', 'Float64')], [{'id': 1, 'value': 2.0}])
+    registry = parse_config({'signals': [declaration()]})
+    SignalWorker(registry, storage).poll_once(_ReadyPoller([Event('r', 'validation_end', 'valid', 1)]))
+    other = _ReadyPoller([Event('other', 'validation_end', 'valid', 1)], run_id='other')
+    assert len(SignalWorker(registry, storage).poll_once(other)) == 1
+    assert CALLS == ['identity', 'identity']
+
+
+def _weight_root(trigger, via_helper=False, act_name='query_projection_weight', table='raw'):
+    reader = {'from': {'table': table}, 'select': ['*'], 'where': {'act_name': act_name},
+              'scope': {'event': 'current'}}
+    if not via_helper:
+        root = dict(name='root', trigger=trigger, inputs=[reader],
+                    transform='tests.test_signals:identity',
+                    output=[{'table': 'result', 'columns': _value_columns()}])
+        return {'signals': [root]}
+    helper = dict(name='helper', trigger={'event': 'on_demand'}, inputs=[reader],
+                  transform='tests.test_signals:identity',
+                  output=[{'signal': 'w', 'columns': _value_columns()}])
+    middle = declaration('middle', 'on_demand', source={'signal': 'w'},
+                         outputs=[{'signal': 'm', 'columns': _value_columns()}])
+    root = declaration(source={'signal': 'm'})
+    root['trigger'] = trigger
+    return {'signals': [root, middle, helper]}
+
+
+@pytest.mark.parametrize('document', [
+    _weight_root({'event': 'validation_end'}),
+    _weight_root({'event': 'iteration_end'}, act_name='grad_norm', table='raw_scalar_float'),
+    _weight_root({'event': 'phase_end'}, via_helper=True),
+], ids=['validation_end', 'iteration_end_without_phase', 'through_on_demand_signals'])
+def test_worker_rejects_current_reads_of_train_only_rows_outside_train(document):
+    from dmi_megatron_integration.signals.capture import check_train_only_current_reads
+    with pytest.raises(ValueError, match="phase: train"):
+        check_train_only_current_reads(parse_config(document), base_table='raw')
+
+
+def test_worker_accepts_train_rooted_current_reads():
+    from dmi_megatron_integration.signals.capture import check_train_only_current_reads
+    from dmi_megatron_integration.signals.config import load_config
+    check_train_only_current_reads(
+        parse_config(_weight_root({'event': 'iteration_end', 'phase': 'train'}, via_helper=True)),
+        base_table='raw')
+    root = os.path.join(os.path.dirname(__file__), '..', 'examples', 'signals')
+    sys.path.insert(0, root)
+    try:
+        check_train_only_current_reads(load_config(os.path.join(root, 'monitoring.yaml')),
+                                       base_table='dmi_training_tensors')
+    finally:
+        sys.path.remove(root)
+
+
+def test_worker_main_rejects_train_only_reads_before_connecting(tmp_path, monkeypatch):
+    import yaml
+    from dmi_megatron_integration.signals import __main__ as worker_main
+    path = tmp_path / 'bad.yaml'
+    path.write_text(yaml.safe_dump(_weight_root({'event': 'validation_end'}, table='dmi_training_tensors')))
+    monkeypatch.setattr(sys, 'argv', ['worker', str(path), '--run-id', 'r', '--producer-ranks', '0'])
+    import clickhouse_driver
+
+    def no_connection(*args, **kwargs):
+        raise AssertionError('the worker connected before checking its configuration')
+
+    monkeypatch.setattr(clickhouse_driver, 'Client', no_connection)
+    with pytest.raises(ValueError, match='phase: train'):
+        worker_main.main()
+
+
+def test_training_capture_planning_does_not_check_worker_reads():
+    from dmi_megatron_integration.signals.capture import compile_capture_plan
+    plan = compile_capture_plan(_weight_root({'event': 'validation_end'}, table='raw'), base_table='raw')
+    assert 'q-weights' in plan['valid']
+
+
+@pytest.mark.parametrize('trigger,message', [
+    ({'event': 'iteration_end', 'phase': 'trian'}, 'invalid trigger phase'),
+    ({'event': 'iteration_end', 'phase': ['train']}, 'invalid trigger phase'),
+    ({'event': 'validation_end', 'phase': 'train'}, 'conflicts with its event'),
+])
+def test_config_rejects_trigger_phases_that_never_fire(trigger, message):
+    document = declaration()
+    document['trigger'] = trigger
+    with pytest.raises(ValueError, match=message):
+        parse_config({'signals': [document]})
+
+
+@pytest.mark.parametrize('trigger', [
+    {'event': 'iteration_end', 'phase': 'train'},
+    {'event': 'validation_end', 'phase': 'valid'},
+    {'event': 'validation_end'},
+])
+def test_config_accepts_valid_trigger_phases(trigger):
+    document = declaration()
+    document['trigger'] = trigger
+    parse_config({'signals': [document]})
+
+
+def test_config_rejects_unknown_scope_phase():
+    document = declaration()
+    document['inputs'][0]['scope'] = {'phase': 'trian'}
+    with pytest.raises(ValueError, match='scope.phase'):
+        parse_config({'signals': [document]})
+    document['inputs'][0]['scope'] = {'phase': 'valid'}
+    parse_config({'signals': [document]})
+
+
+def with_params(rows, *, scale, label='none'):
+    CALLS.append(('with_params', scale, label))
+    return ([{'id': row.id, 'value': row.value * scale} for row in rows],)
+
+
+class _MemoryStorage:
+    """Worker-facing storage double: every input query returns the same rows."""
+
+    def __init__(self, rows):
+        self.rows, self.written = rows, []
+
+    def load_completed(self, run_id):
+        return set()
+
+    def record_completed(self, run_id, keys):
+        pass
+
+    def read(self, query, event, virtuals):
+        return [Row(row) for row in self.rows]
+
+    def write(self, output, rows):
+        self.written.append((output.name, rows))
+
+
+def test_params_are_passed_as_keyword_arguments():
+    document = declaration(transform='with_params')
+    document['params'] = {'scale': 3, 'label': 'x'}
+    registry = parse_config({'signals': [document]})
+    assert registry.signals['root'].params == {'scale': 3, 'label': 'x'}
+    storage = _MemoryStorage([{'id': 1, 'value': 2.0}])
+    CALLS.clear()
+    SignalWorker(registry, storage).execute('root', Event('r', 'validation_end', 'valid', 1))
+    assert CALLS == [('with_params', 3, 'x')]
+    [(name, rows)] = storage.written
+    assert name == 'result' and [dict(row) for row in rows] == [{'id': 1, 'value': 6.0}]
+
+
+def test_signal_without_params_is_called_positionally():
+    outputs = [{'table': 'result', 'columns': [{'name': 'id', 'type': 'Int64'}, {'name': 'score', 'type': 'Float64'}]}]
+    registry = parse_config({'signals': [declaration(transform='selected', outputs=outputs)]})
+    assert registry.signals['root'].params == {}
+    storage = _MemoryStorage([{'id': 1, 'value': 2.0}])
+    CALLS.clear()
+    SignalWorker(registry, storage).execute('root', Event('r', 'validation_end', 'valid', 1))
+    assert CALLS == ['selected']
+
+
+@pytest.mark.parametrize('params', [[1, 2], 'scale', {'not-an-identifier': 1}])
+def test_config_rejects_invalid_params(params):
+    document = declaration(transform='with_params')
+    document['params'] = params
+    with pytest.raises(ValueError, match='params'):
+        parse_config({'signals': [document]})
+
+
+@pytest.mark.parametrize('bounds', [{'previous': 0}, {'previous': -1}, {'previous': True},
+                                    {'previous': 1, 'from': 0}, {'previous': 1, 'through': 3}])
+def test_config_rejects_invalid_previous_scope(bounds):
+    document = declaration(event='iteration_end')
+    document['inputs'][0]['scope'] = {'training_iteration': bounds}
+    with pytest.raises(ValueError, match='previous'):
+        parse_config({'signals': [document]})
+
+
+def test_config_rejects_previous_with_current_event():
+    document = declaration(event='iteration_end')
+    document['inputs'][0]['scope'] = {'event': 'current', 'training_iteration': {'previous': 1}}
+    with pytest.raises(ValueError, match='previous'):
+        parse_config({'signals': [document]})
+
+
+def _train_iteration(storage, coords, batch, attempts):
+    """Seed payload rows and iteration metadata; the last attempt advances."""
+    columns = storage.schema('raw_iteration_metadata')
+    names = [n for n, _ in columns]
+    for attempt in attempts:
+        payload(storage, coords, 0, attempt, batch=batch, phase='train')
+    for attempt in attempts:
+        if attempt < 0:
+            continue
+        status = 1 if attempt == attempts[-1] else 0
+        values = ('r', 'train', batch, batch, 0, 0, attempt, status, 0, 1)
+        storage._insert('raw_iteration_metadata', [dict(zip(names, values))], columns)
+
+
+def test_previous_scope_reads_the_earlier_advancing_attempt(storage):
+    coords = capture_tables(storage)
+    _train_iteration(storage, coords, 4, [-1])  # initial snapshot, not an attempt
+    _train_iteration(storage, coords, 5, [0])
+    _train_iteration(storage, coords, 6, [0, 1])  # attempt 0 retried
+    _train_iteration(storage, coords, 7, [0])
+    query = {'from': {'table': 'raw'}, 'select': ['*'], 'scope': {'training_iteration': {'previous': 1}}}
+    event = Event('r', 'iteration_end', 'train', 7, global_batch_id=7, attempt_id=0)
+    rows = storage.read(query, event, {})
+    assert {(r.global_batch_id, r.attempt_id) for r in rows} == {(6, 1)}
+    query['scope']['training_iteration']['previous'] = 2
+    assert {(r.global_batch_id, r.attempt_id) for r in storage.read(query, event, {})} == {(5, 0)}
+    first = Event('r', 'iteration_end', 'train', 5, global_batch_id=5, attempt_id=0)
+    query['scope']['training_iteration']['previous'] = 1
+    assert storage.read(query, first, {}) == []
+
+
+def test_previous_scope_requires_a_train_iteration_root(storage):
+    capture_tables(storage)
+    query = {'from': {'table': 'raw'}, 'select': ['*'], 'scope': {'training_iteration': {'previous': 1}}}
+    with pytest.raises(ValueError, match='previous'):
+        storage.read(query, Event('r', 'validation_end', 'valid', 7), {})

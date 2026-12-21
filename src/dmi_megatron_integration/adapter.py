@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from math import prod
+from typing import Any, Callable, Mapping, Sequence
+import weakref
 
 import torch
+from dmi.hooks import point as _hook_point
+from dmi.hooks.producer_plan import _align_up, _dtype_element_size, _payload_alignment
 
 from dmi.api.v1 import (
     HookOutput,
@@ -22,15 +26,20 @@ from dmi.api.v1 import (
     TransportType,
 )
 
+from .hooks.selection import hook_enabled_in_phase
 from .hooks.specs import (
     DimSpec,
     HookInputLayout,
     HookPhase,
     HookRuntimeMode,
+    MegatronDistributedInfo,
     MegatronHookSpec,
     MegatronMetadataField,
+    ShardPolicy,
 )
-from .metadata_context import DMIMetadataContext
+from .metadata_context import (
+    DMIMetadataContext, _PreparedPacking, _normalize_int_tuple, _prepare_valid_counts,
+)
 from .records.format import required_record_metadata_fields
 from .records.metadata import MegatronRecordMetadata
 
@@ -51,6 +60,24 @@ class MegatronTrainingContext:
     shard_rank: int = 0
     token_start: int = 0
     model_id: str | None = None
+    _packing: _PreparedPacking | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        counts = _normalize_int_tuple(self.valid_counts)
+        object.__setattr__(self, "valid_counts", counts)
+        object.__setattr__(self, "dataset_ids", _normalize_int_tuple(self.dataset_ids))
+        for name in (
+            "global_batch_id", "microbatch_id", "attempt_id", "scope_id", "dp_rank",
+            "shard_rank", "token_start",
+        ):
+            object.__setattr__(self, name, int(getattr(self, name)))
+        object.__setattr__(self, "phase", str(self.phase))
+        if self.model_id is not None:
+            object.__setattr__(self, "model_id", str(self.model_id))
+        if self._packing is None:
+            object.__setattr__(self, "_packing", _PreparedPacking(_prepare_valid_counts(counts)))
+        elif self._packing.global_counts.counts != counts:
+            raise ValueError("schedule valid counts disagree with prepared CPU packing metadata")
 
 
 @dataclass(frozen=True)
@@ -90,8 +117,8 @@ class MegatronEventCoordinates:
         return MegatronTrainingContext(
             global_batch_id=int(global_batch_id),
             microbatch_id=int(self.microbatch_id),
-            valid_counts=tuple(int(value) for value in valid_counts),
-            dataset_ids=tuple(int(value) for value in dataset_ids),
+            valid_counts=valid_counts,
+            dataset_ids=dataset_ids,
             attempt_id=int(attempt_id),
             direction=str(self.direction),
             phase=str(self.phase),
@@ -127,6 +154,14 @@ class _ProducerSemantics:
     need_token_range: bool
     suppress_recompute: bool
     record_direction: str
+    tp_sequence_start: int | None = None
+    tp_sequence_length: int | None = None
+    packed_size_fn: Callable[[int, int], int] | None = field(
+        default=None, repr=False, compare=False,
+    )
+    eager_nbytes: Callable[[], int] | None = field(default=None, repr=False, compare=False)
+    eager_transport_args: tuple[int, ...] | None = field(default=None, repr=False, compare=False)
+    requires_valid_count: bool | None = field(default=None, repr=False, compare=False)
 
     @property
     def signature(self) -> tuple[object, ...]:
@@ -141,6 +176,8 @@ class _ProducerSemantics:
             self.need_token_range,
             self.suppress_recompute,
             self.record_direction,
+            self.tp_sequence_start,
+            self.tp_sequence_length,
         )
 
 
@@ -158,6 +195,8 @@ class MegatronFullIterationPlan:
     _semantics: tuple[_ProducerSemantics, ...] = field(
         default=(), repr=False, compare=False
     )
+    _producer_plan: ProducerPlan = field(init=False, repr=False, compare=False)
+    _sizing: _CapturedSizing = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "entries", tuple(self.entries))
@@ -166,6 +205,11 @@ class MegatronFullIterationPlan:
             raise ValueError(
                 "full-iteration plan entry and semantic counts must match"
             )
+        plan = ProducerPlan(tuple(item.producer for item in self.entries))
+        object.__setattr__(self, "_producer_plan", plan)
+        object.__setattr__(self, "_sizing", _CapturedSizing(
+            plan.entries, self._semantics, tuple(item.event.microbatch_id for item in self.entries),
+        ))
 
     @classmethod
     def from_plan_and_events(
@@ -196,7 +240,7 @@ class MegatronFullIterationPlan:
 
     @property
     def producer_plan(self) -> ProducerPlan:
-        return ProducerPlan(tuple(item.producer for item in self.entries))
+        return self._producer_plan
 
     @property
     def signature(self) -> tuple[tuple[object, ...], ...]:
@@ -218,6 +262,135 @@ class _ConfiguredHook:
     scope_id: int
     record_dp_rank: int | None
     record_shard_rank: int | None
+    tp_sequence_start: int | None
+    tp_sequence_length: int | None
+    output_semantics: tuple[_ProducerSemantics, ...] = ()
+
+
+def _make_packed_size_fn(feature_bytes: int, *, local: bool) -> Callable[[int, int], int]:
+    alignment = _payload_alignment()
+    if local:
+        def size_fn(token_count: int, local_token_count: int) -> int:
+            return _align_up(local_token_count * feature_bytes, alignment)
+    else:
+        def size_fn(token_count: int, local_token_count: int) -> int:
+            return _align_up(token_count * feature_bytes, alignment)
+    return size_fn
+
+
+class _CapturedSizing:
+    """Graph-owned sizing function; live counts exist only during resolve()."""
+
+    def __init__(self, entries, semantics, microbatches=None):
+        self.entries = tuple(entries)
+        self.semantics = tuple(semantics)
+        groups = tuple(0 for _ in entries) if microbatches is None else tuple(microbatches)
+        self.groups = groups
+        self._representatives = tuple(dict.fromkeys(groups))
+        alignment = _payload_alignment()
+        coefficients = {key: [0, 0] for key in self._representatives}
+        constant = 0
+        eligible = True
+        local_intervals = set()
+        for entry, semantic, group in zip(entries, semantics, groups):
+            if entry.transport_type is TransportType.IDENTITY:
+                value = prod(entry.input_shape) * entry.element_size
+                constant += value
+                eligible &= value % alignment == 0
+            elif entry.transport_type is TransportType.SEQ_PREFIX_PACK:
+                value = int(entry.transport_args[0])
+                local = semantic.tp_sequence_start is not None
+                coefficients[group][int(local)] += value
+                eligible &= value % alignment == 0
+                if local:
+                    local_intervals.add((semantic.tp_sequence_start, semantic.tp_sequence_length))
+            else:
+                eligible = False
+        pairs = tuple(tuple(pair) for pair in coefficients.values())
+        eligible &= len(set(pairs)) <= 1 and len(local_intervals) <= 1
+        self._local_interval = next(iter(local_intervals), None)
+        self._parameters = None
+        self._resolved = None
+        if eligible:
+            a, c = pairs[0] if pairs else (0, 0)
+            self.mode = "simplified"
+            self.coefficients = (a, c, constant)
+
+            def size_fn(token_count, local_token_count):
+                return a * token_count + c * local_token_count + constant
+        else:
+            self.mode = "recursive"
+            self.coefficients = None
+
+            def child(index):
+                def leaf(token_count, local_token_count):
+                    value = MegatronAdaptor._resolved_output_bytes(
+                        self.entries[index], self.semantics[index], self._parameters[index],
+                    )
+                    self._resolved.append(value)
+                    return value
+                return leaf
+
+            children = tuple(child(index) for index in range(len(entries)))
+
+            def size_fn(token_count, local_token_count):
+                return sum(leaf(token_count, local_token_count) for leaf in children)
+        self.size_fn = size_fn
+
+    def resolve(self, packings):
+        if len(packings) != len(self.entries):
+            raise ValueError("graph sizing context count mismatch")
+        if self.mode == "recursive":
+            self._parameters = tuple(packings)
+            self._resolved = []
+            try:
+                total = self.size_fn(0, 0)
+                return total, tuple(self._resolved)
+            finally:
+                self._parameters = None
+                self._resolved = None
+        representatives = {}
+        for group, packing in zip(self.groups, packings):
+            representatives.setdefault(group, packing)
+        global_total = 0
+        local_total = 0
+        for packing in representatives.values():
+            if packing is not None:
+                global_total += packing.global_counts.token_count
+                if self._local_interval is not None:
+                    start, length = self._local_interval
+                    key = (start, length)
+                    if key not in packing.local_counts:
+                        packing.local_counts[key] = _prepare_valid_counts(
+                            packing.global_counts.counts, sequence_start=start, sequence_length=length,
+                        )
+                    local_total += packing.local_counts[key].token_count
+        total = self.size_fn(global_total, local_total)
+        sizes = tuple(MegatronAdaptor._resolved_output_bytes(entry, semantic, packing)
+                      for entry, semantic, packing in zip(self.entries, self.semantics, packings))
+        return total, sizes
+
+
+@dataclass
+class _CapturedPlanState:
+    owner: Any
+    semantics: tuple[_ProducerSemantics, ...]
+    sizing: _CapturedSizing
+    selected: dict[tuple[HookPhase, HookPhase], ProducerPlan] = field(default_factory=dict)
+
+
+_MISSING = object()
+
+
+def _native_extension():
+    from dmi.transport.native import _load_extension
+    return _load_extension()
+
+
+def _MONITORING_DEBUG() -> bool:
+    return bool(_hook_point._MONITORING_DEBUG)
+
+
 
 
 @dataclass(frozen=True)
@@ -275,13 +448,43 @@ class InvocationIdAllocator:
         token_start: int,
         record_type: RecordType,
     ) -> int:
+        key = self._key(
+            model_id=model_id, phase=phase, global_batch_id=global_batch_id,
+            attempt_id=attempt_id, dp_rank=dp_rank, microbatch_id=microbatch_id,
+            direction=direction, output_id=output_id, layer_no=layer_no,
+            shard_rank=shard_rank, token_start=token_start, record_type=record_type,
+        )
+        invocation_id = self._next_by_key.get(key, 0)
+        self._next_by_key[key] = invocation_id + 1
+        return invocation_id
+
+    def is_first(self, **allocation: Any) -> bool:
+        """Whether ``allocate(**allocation)`` would return 0, without allocating."""
+        return self._key(**allocation) not in self._next_by_key
+
+    def _key(
+        self,
+        *,
+        model_id: str,
+        phase: str,
+        global_batch_id: int,
+        attempt_id: int,
+        dp_rank: int,
+        microbatch_id: int,
+        direction: str,
+        output_id: int,
+        layer_no: int,
+        shard_rank: int,
+        token_start: int,
+        record_type: RecordType,
+    ) -> tuple[object, ...]:
         prefix = (str(model_id), str(phase), int(global_batch_id), int(attempt_id))
         if self._active is None or prefix != self._active:
             raise RuntimeError(
                 "DMI invocation allocation does not match the active attempt: "
                 f"active={self._active!r}, row={prefix!r}"
             )
-        key = (
+        return (
             *prefix,
             int(dp_rank),
             int(microbatch_id),
@@ -292,9 +495,6 @@ class InvocationIdAllocator:
             int(token_start),
             int(record_type),
         )
-        invocation_id = self._next_by_key.get(key, 0)
-        self._next_by_key[key] = invocation_id + 1
-        return invocation_id
 
     def end_attempt(self, *, attempt_id: int) -> None:
         if self._active is None:
@@ -453,7 +653,15 @@ class MegatronHookRuntime:
     def _set_null_mode(self, enabled: bool) -> None:
         self.adaptor.engine.set_capture_enabled(not bool(enabled))
 
+    def execution_phase(self) -> str:
+        ctx = self.adaptor.current_context
+        if self.mode is HookRuntimeMode.CAPTURE_RECORD and not self.capture_event_context:
+            return "train"
+        return ctx.phase if ctx else "train"
+
     def should_emit(self, hook: HookPointV1) -> bool:
+        if not hook_enabled_in_phase(hook, self.execution_phase()):
+            return False
         if self._te_capture_session_active and self._capture_builder is None:
             return False
         if not self.adaptor._hook_suppress_recompute(hook):
@@ -482,18 +690,22 @@ class MegatronHookRuntime:
         output_spec: TransportSpec,
         output: HookOutput,
     ) -> StepReservation | None:
-        semantics = self.adaptor._producer_semantics(
-            hook=hook,
-            output_id=output_id,
-            output_spec=output_spec,
-        )
+        output_phases = getattr(hook, "megatron_output_phases", None)
+        if output_phases is not None:
+            name = self.adaptor._configured_hook(hook).policy.outputs[output_index].name
+            if self.execution_phase() not in output_phases[name]:
+                # No reservation/metadata/producer: same no-dispatch return as
+                # the existing CPU-direct path, before recording graph entries.
+                return StepReservation.OVERSIZED
+        semantics = self.adaptor._configured_hook(hook).output_semantics[output_index]
         builder = self._capture_builder
         if builder is None:
-            return self.adaptor.emit_immediate_output(
+            reservation = self.adaptor.emit_immediate_output(
                 semantics=semantics,
                 output_spec=output_spec,
                 output=output,
             )
+            return reservation
         entry = builder.record_output(
             output_id=int(output_id),
             output_spec=output_spec,
@@ -528,7 +740,8 @@ class MegatronIterationHookRuntime:
             raise RuntimeError("Iteration runtime received a non-ITERATION hook")
         if configured.policy.record_type is not RecordType.PER_ITERATION:
             raise RuntimeError("Iteration runtime received a non-PER_ITERATION hook")
-        return True
+        ctx = self.adaptor.current_iteration_context
+        return hook_enabled_in_phase(hook, ctx.phase if ctx else "train")
 
     def prepare_output(
         self,
@@ -539,12 +752,7 @@ class MegatronIterationHookRuntime:
         output_spec: TransportSpec,
         output: HookOutput,
     ) -> StepReservation:
-        del output_index
-        semantics = self.adaptor._producer_semantics(
-            hook=hook,
-            output_id=output_id,
-            output_spec=output_spec,
-        )
+        semantics = self.adaptor._configured_hook(hook).output_semantics[output_index]
         return self.adaptor.emit_iteration_output(semantics, output_spec, output)
 
 
@@ -565,12 +773,29 @@ class MegatronAdaptor:
         self.dims: dict[str | DimSpec, int] = dict(dims or {})
         self.configured_hooks: list[_ConfiguredHook] = []
         self._configured_by_hook: dict[int, _ConfiguredHook] = {}
-        self._plan_semantics_by_id: dict[int, tuple[_ProducerSemantics, ...]] = {}
+        self._plan_states_by_id: dict[int, _CapturedPlanState] = {}
         self.current_context: MegatronTrainingContext | None = None
+        self._event_packing: _PreparedPacking | None = None
         self.current_iteration_context: MegatronTrainingContext | None = None
         self.hook_runtime = MegatronHookRuntime(self)
         self.iteration_hook_runtime = MegatronIterationHookRuntime(self)
         self.invocation_allocator: InvocationIdAllocator | None = None
+        self._metadata_context: DMIMetadataContext | None = None
+        # Per packed hook: [valid attr, prefix attr, source field, source
+        # prefix field, last validated valid tensor, last validated prefix].
+        self._eager_packed_info: dict[int, list] = {}
+        self._direct_packed_consumers: tuple[HookPointV1, ...] = ()
+        self._direct_packed_phase_ok: dict[str, bool] = {}
+        self.eager_direct_packed_enabled = False
+        self._direct_packed_microbatch: int | None = None
+        # Graph-replay reservation templates (see _prepare_cached_replay), the
+        # native launcher that submits them, and the invocation allocations
+        # recorded while one template is built.
+        self._replay_templates: dict[tuple, tuple] = {}
+        self._emit_templates: dict[tuple, tuple] = {}
+        self._eager_entries: dict[tuple, tuple] = {}
+        self._replay_launcher: Any = _MISSING
+        self._invocation_log: list | None = None
 
     def begin_capture_plan(
         self,
@@ -657,9 +882,21 @@ class MegatronAdaptor:
             raise ValueError("DMI hook bindings contain a duplicate HookPointV1")
         self.configured_hooks = []
         self._configured_by_hook = {}
+        self._plan_states_by_id.clear()
+        self._replay_templates.clear()
+        self._emit_templates.clear()
+        self._eager_entries.clear()
+        self._metadata_context = metadata_context
+        self._eager_packed_info = {}
+        self._direct_packed_phase_ok = {}
+        self._direct_packed_microbatch = None
+        direct_consumers = []
         for binding in bindings:
             hook = binding.hook
             policy = self._hook_policy(hook)
+            tp_sequence_start, tp_sequence_length = self._tp_sequence_interval(
+                hook, policy
+            )
             is_iteration = id(hook) in iteration_ids
             self._validate_binding(
                 binding,
@@ -667,6 +904,20 @@ class MegatronAdaptor:
                 is_iteration=is_iteration,
                 active_input_layout=active_input_layout,
             )
+            if not is_iteration and any(
+                output.transport_type is TransportType.SEQ_PREFIX_PACK for output in policy.outputs
+            ):
+                direction = self._hook_phase(hook).name.lower()
+                field_name = ("tp_seq_sharded_valid_count"
+                              if policy.shard_policy is ShardPolicy.TP_SEQUENCE_SHARDED
+                              else "valid_count")
+                self._eager_packed_info[id(hook)] = [
+                    f"valid_count_{direction}", f"valid_count_prefix_{direction}",
+                    field_name, field_name + "_prefix", None, None,
+                ]
+            if MegatronMetadataField.VALID_COUNT in policy.preprocess_metadata_fields:
+                # Reads the current valid-count buffers itself, not via producers.
+                direct_consumers.append(hook)
             if metadata_context is not None and not is_iteration:
                 phase = self._hook_phase(hook)
                 for metadata_field in policy.binding_metadata_fields:
@@ -676,6 +927,7 @@ class MegatronAdaptor:
                             metadata_context,
                             binding.scope_id,
                             phase,
+                            policy,
                         )
                     elif metadata_field is MegatronMetadataField.SEGMENT_METADATA:
                         self._bind_segment_context(
@@ -689,11 +941,22 @@ class MegatronAdaptor:
                             "unsupported hook binding metadata field: "
                             f"{metadata_field.value}"
                         )
-            physical = policy.resolve(self.dims)
+            hook_dims = self.dims
+            if tp_sequence_length is not None:
+                hook_dims = dict(self.dims)
+                hook_dims[DimSpec.SEQ] = tp_sequence_length
+                hook_dims[DimSpec.SEQ.value] = tp_sequence_length
+            physical = policy.resolve(hook_dims)
             physical = HookSpecV1(
                 name=physical.name,
                 outputs=physical.outputs,
-                preprocess=self._record_preprocess(hook, physical),
+                preprocess=self._record_preprocess(
+                    hook,
+                    physical,
+                    policy=policy,
+                    tp_sequence_start=tp_sequence_start,
+                    tp_sequence_length=tp_sequence_length,
+                ),
                 enabled_by=physical.enabled_by,
             )
             hook.spec = physical
@@ -704,6 +967,8 @@ class MegatronAdaptor:
                 scope_id=int(binding.scope_id),
                 record_dp_rank=binding.record_dp_rank,
                 record_shard_rank=binding.record_shard_rank,
+                tp_sequence_start=tp_sequence_start,
+                tp_sequence_length=tp_sequence_length,
             )
             self.configured_hooks.append(configured)
             self._configured_by_hook[id(hook)] = configured
@@ -719,6 +984,17 @@ class MegatronAdaptor:
                 gate_tensor=gate_tensor,
                 gate_value=int(self._hook_phase(hook).value),
             )
+            for output in policy.outputs:
+                _dtype_element_size(output.dtype)
+            configured = replace(configured, output_semantics=tuple(
+                self._producer_semantics(
+                    hook=hook, output_id=output_id, output_spec=output_spec,
+                )
+                for output_id, output_spec in zip(hook._output_ids, physical.outputs)
+            ))
+            self.configured_hooks[-1] = configured
+            self._configured_by_hook[id(hook)] = configured
+        self._direct_packed_consumers = tuple(direct_consumers)
         retain_recompute = any(
             item.policy.record_type in (RecordType.PER_SAMPLE, RecordType.PER_EXECUTION)
             and not self._hook_suppress_recompute(item.hook)
@@ -729,6 +1005,10 @@ class MegatronAdaptor:
             if bool(activation_recompute_enabled) and retain_recompute
             else None
         )
+        if metadata_context is not None:
+            # Recompute re-runs retained hooks inside the backward of their
+            # microbatch, after later forwards refilled the forward slot.
+            metadata_context.refresh_forward_on_backward = self.invocation_allocator is not None
 
     def _validate_binding(
         self,
@@ -766,6 +1046,56 @@ class MegatronAdaptor:
                 f"{active_input_layout.value!r}"
             )
 
+    def _tp_sequence_interval(
+        self,
+        hook: HookPointV1,
+        policy: MegatronHookSpec,
+    ) -> tuple[int | None, int | None]:
+        if policy.shard_policy is not ShardPolicy.TP_SEQUENCE_SHARDED:
+            return None, None
+        if policy.record_type is not RecordType.PER_SAMPLE or len(policy.outputs) != 1:
+            raise ValueError(
+                "TP_SEQUENCE_SHARDED requires one PER_SAMPLE output"
+            )
+        output = policy.outputs[0]
+        # A reduced batch-first output still describes this source interval.
+        if not (
+            (
+                output.transport_type is TransportType.SEQ_PREFIX_PACK
+                and tuple(output.input_shape[:2]) == (DimSpec.SEQ, DimSpec.BATCH)
+            )
+            or (
+                output.transport_type is TransportType.IDENTITY
+                and tuple(output.input_shape[:1]) == (DimSpec.BATCH,)
+            )
+        ):
+            raise ValueError(
+                "TP_SEQUENCE_SHARDED requires [SEQ, BATCH, ...] "
+                "SEQ_PREFIX_PACK input or [BATCH, ...] IDENTITY input"
+            )
+        distributed_info = getattr(hook, "megatron_distributed_info", None)
+        if not isinstance(distributed_info, MegatronDistributedInfo):
+            raise TypeError(
+                "TP_SEQUENCE_SHARDED hook requires MegatronDistributedInfo"
+            )
+        global_sequence_length = self.dims.get(
+            DimSpec.SEQ, self.dims.get(DimSpec.SEQ.value)
+        )
+        if global_sequence_length is None:
+            raise KeyError("TP_SEQUENCE_SHARDED requires DimSpec.SEQ")
+        tp_world_size = int(distributed_info.tp_world_size)
+        tp_rank = int(distributed_info.tp_rank)
+        if tp_world_size <= 0 or not 0 <= tp_rank < tp_world_size:
+            raise ValueError("invalid TP rank or world size in MegatronDistributedInfo")
+        if int(global_sequence_length) % tp_world_size != 0:
+            raise ValueError(
+                "DMI TP sequence sharding requires sequence length divisible by "
+                f"tensor-model-parallel size: {global_sequence_length} % "
+                f"{tp_world_size} != 0"
+            )
+        local_length = int(global_sequence_length) // tp_world_size
+        return tp_rank * local_length, local_length
+
     def begin_attempt(self, *, phase: str, global_batch_id: int, attempt_id: int) -> None:
         if self.invocation_allocator is not None:
             self.invocation_allocator.begin_attempt(
@@ -779,11 +1109,40 @@ class MegatronAdaptor:
         if self.invocation_allocator is not None:
             self.invocation_allocator.end_attempt(attempt_id=attempt_id)
 
+    def configure_eager_direct_packed_metadata(self, enabled: bool) -> None:
+        self.eager_direct_packed_enabled = bool(enabled)
+        self._direct_packed_phase_ok = {}
+
+    def eager_direct_packed_allowed(self, phase: str) -> bool:
+        """Whether this eager scope may skip the current packed-count copies.
+
+        Only non-train phases outside capture, and only when no enabled hook
+        reads the current valid-count buffers directly.
+        """
+        if not self.eager_direct_packed_enabled or phase == "train" or self._metadata_context is None:
+            return False
+        runtime = self.hook_runtime
+        if (runtime.mode is not HookRuntimeMode.EAGER_IMMEDIATE
+                or runtime._capture_builder is not None or runtime.te_capture_session_active):
+            return False
+        allowed = self._direct_packed_phase_ok.get(phase)
+        if allowed is None:
+            allowed = self._direct_packed_phase_ok[phase] = not any(
+                hook.enabled and hook_enabled_in_phase(hook, phase)
+                for hook in self._direct_packed_consumers
+            )
+        return allowed
+
+    def set_direct_packed_microbatch(self, microbatch_id: int | None) -> None:
+        self._direct_packed_microbatch = microbatch_id
+
     def set_current_event(self, ctx: MegatronTrainingContext) -> None:
         self.current_context = ctx
+        self._event_packing = ctx._packing
 
     def clear_current_event(self) -> None:
         self.current_context = None
+        self._event_packing = None
 
     def set_current_iteration(self, ctx: MegatronTrainingContext) -> None:
         if self.current_iteration_context is not None:
@@ -815,12 +1174,166 @@ class MegatronAdaptor:
         output_spec: TransportSpec,
         output: HookOutput,
     ) -> StepReservation:
-        entry = ProducerPlanBuilder().record_output(
+        # Only prepare_output's non-capture branch calls this method. Capture
+        # builders/replay retain from_output(), emit_prepared_output(), and
+        # the original metadata path.
+        ctx = self.current_context
+        tensor = output.tensor
+        if ctx is not None and isinstance(tensor, torch.Tensor):
+            # The entry and reservation bytes depend only on these inputs; a
+            # repeat skips rebuilding them (first use runs every check below).
+            nbytes = None if semantics.eager_nbytes is None else int(semantics.eager_nbytes())
+            key = (id(semantics), id(output_spec), tensor.shape, tensor.dtype, nbytes,
+                   ctx.valid_counts)
+            cached = self._eager_entries.get(key)
+            if cached is None or cached[0] is not semantics or cached[1] is not output_spec:
+                entry, reservation_bytes = self._build_eager_entry(
+                    semantics, output_spec, output, nbytes, ctx)
+                if len(self._eager_entries) >= 4096:
+                    self._eager_entries.clear()
+                self._eager_entries[key] = cached = (semantics, output_spec, entry, reservation_bytes)
+            _, _, entry, reservation_bytes = cached
+            reservation = self._emit_cached(entry, semantics, ctx, output, reservation_bytes,
+                                            key=key)
+            if reservation is not None:
+                return reservation
+            return self.record_runtime._emit_prepared_output(
+                entry, self._record_metadata(ctx, semantics), output,
+                reservation_bytes=reservation_bytes,
+            )
+        entry, input_bytes = ProducerPlanEntry._from_eager_output(
             output_id=semantics.output_id,
             output_spec=output_spec,
             output=output,
+            transport_args=(semantics.eager_transport_args
+                            if semantics.eager_transport_args is not None
+                            else ProducerPlanBuilder._transport_args(output_spec)),
         )
-        return self.emit_prepared_output(entry, semantics, output)
+        if semantics.eager_nbytes is not None:
+            nbytes = int(semantics.eager_nbytes())
+            if entry.transport_type is not TransportType.SEGMENTED_PACK:
+                raise ValueError("Explicit eager byte sizing requires segmented transport")
+            row_bytes = entry.transport_args[0]
+            if nbytes < 0 or nbytes % row_bytes or nbytes > input_bytes:
+                raise ValueError("Invalid sampled output byte count")
+            entry = replace(entry, output_shape=(nbytes // row_bytes, *entry.input_shape[1:]),
+                            reservation_upper_bytes=nbytes)
+        ctx = self.current_context
+        if ctx is None:
+            raise RuntimeError("Megatron DMI hook emitted without a schedule event")
+        reservation_bytes = (_align_up(input_bytes)
+                             if entry.transport_type is TransportType.IDENTITY
+                             else self._resolved_output_bytes(entry, semantics, self._event_packing))
+        return self.record_runtime._emit_prepared_output(
+            entry, self._record_metadata(ctx, semantics), output,
+            reservation_bytes=reservation_bytes,
+        )
+
+    def _build_eager_entry(
+        self,
+        semantics: _ProducerSemantics,
+        output_spec: TransportSpec,
+        output: HookOutput,
+        nbytes: int | None,
+        ctx: MegatronTrainingContext,
+    ) -> tuple[ProducerPlanEntry, int]:
+        """The eager entry and reservation bytes, with the general path's checks."""
+        entry, input_bytes = ProducerPlanEntry._from_eager_output(
+            output_id=semantics.output_id,
+            output_spec=output_spec,
+            output=output,
+            transport_args=(semantics.eager_transport_args
+                            if semantics.eager_transport_args is not None
+                            else ProducerPlanBuilder._transport_args(output_spec)),
+        )
+        if nbytes is not None:
+            if entry.transport_type is not TransportType.SEGMENTED_PACK:
+                raise ValueError("Explicit eager byte sizing requires segmented transport")
+            row_bytes = entry.transport_args[0]
+            if nbytes < 0 or nbytes % row_bytes or nbytes > input_bytes:
+                raise ValueError("Invalid sampled output byte count")
+            entry = replace(entry, output_shape=(nbytes // row_bytes, *entry.input_shape[1:]),
+                            reservation_upper_bytes=nbytes)
+        reservation_bytes = (_align_up(input_bytes)
+                             if entry.transport_type is TransportType.IDENTITY
+                             else self._resolved_output_bytes(entry, semantics, self._event_packing))
+        return entry, reservation_bytes
+
+    def _emit_cached(
+        self,
+        entry: ProducerPlanEntry,
+        semantics: _ProducerSemantics,
+        ctx: MegatronTrainingContext,
+        output: HookOutput,
+        reservation_bytes: int,
+        *,
+        key: tuple,
+    ) -> StepReservation | None:
+        """Eager emits that differ only in batch/microbatch ids reuse one template.
+
+        The key holds the full eager entry (shapes, dtype, sampled rows, bound)
+        and its reservation bytes, so any size change misses. A hit submits the
+        template first and allocates invocation ids and record counts only when
+        it reserved; an oversized hit has changed nothing and runs the general
+        path (descriptor push plus CPU-direct payload). A miss runs the general
+        path's steps and keeps a template only when every row has the expected
+        id cells and invocation id 0. Returns None for the general path.
+        """
+        runtime = self.record_runtime
+        transport = getattr(runtime, "_transport", None)
+        if (
+            _MONITORING_DEBUG() or transport is None or transport.null_offload
+            or getattr(runtime, "_native_encode", None) is None
+        ):
+            return None
+        launcher = self._replay_template_launcher()
+        if launcher is None:
+            return None
+        # ``key`` (hook, output spec, tensor shape/dtype, sampled bytes, valid
+        # counts) determines the entry and reservation bytes.
+        key = (key, ctx.model_id, ctx.phase, ctx.direction, ctx.attempt_id, ctx.dp_rank,
+               ctx.shard_rank, ctx.token_start, ctx.dataset_ids)
+        batch, microbatch = ctx.global_batch_id, ctx.microbatch_id
+        cached = self._emit_templates.get(key)
+        if cached is not None and cached[0] is semantics:
+            _, template_id, counted_rows, allocations = cached
+            calls = [dict(allocation, global_batch_id=int(batch), microbatch_id=int(microbatch))
+                     for allocation in allocations]
+            allocator = self.invocation_allocator
+            if calls and not all(allocator.is_first(**call) for call in calls):
+                return None
+            reservation = StepReservation(launcher.submit(template_id, batch, microbatch))
+            if reservation is StepReservation.OVERSIZED:
+                return None
+            for call in calls:
+                allocator.allocate(**call)
+            record_format = runtime._format
+            if record_format.count_records and ctx.attempt_id >= 0 and counted_rows:
+                counts = record_format._expected_records
+                count_key = (ctx.phase, batch, ctx.attempt_id)
+                counts[count_key] = counts.get(count_key, 0) + counted_rows
+            return reservation
+        self._invocation_log = []
+        try:
+            metadata = self._record_metadata(ctx, semantics)
+        finally:
+            log, self._invocation_log = self._invocation_log, None
+        descriptor = runtime._encode_submission(metadata, entry)
+        items = runtime._reservation_items((entry,), (reservation_bytes,))
+        _, common, rows, _ = descriptor
+        if (all(invocation_id == 0 for _, invocation_id in log) and rows
+                and common[4] == batch and common[6] == microbatch):
+            self._limit_templates()
+            template_id = launcher.add_template(
+                items, (descriptor,), transport._compiled_record_schema, 4, 6)
+            counted_rows = (len(rows) if metadata.act_name != "iteration_attempt_status" else 0)
+            self._emit_templates[key] = (semantics, template_id, counted_rows,
+                                         tuple(allocation for allocation, _ in log))
+        reservation = StepReservation(runtime._combined_submit(
+            items, (descriptor,), submit_oversized=True))
+        if reservation is StepReservation.OVERSIZED:
+            transport.submit_record_cpu_direct(output, entry)
+        return reservation
 
     def emit_prepared_output(
         self,
@@ -832,7 +1345,10 @@ class MegatronAdaptor:
         if ctx is None:
             raise RuntimeError("Megatron DMI hook emitted without a schedule event")
         metadata = self._record_metadata(ctx, semantics)
-        return self.record_runtime.emit_output(entry, metadata, output)
+        return self.record_runtime._emit_prepared_output(
+            entry, metadata, output,
+            reservation_bytes=self._resolved_output_bytes(entry, semantics, self._event_packing),
+        )
 
     def emit_iteration_output(
         self,
@@ -848,37 +1364,74 @@ class MegatronAdaptor:
         if output_spec.storage in (OutputStorage.SCALAR_FLOAT, OutputStorage.SCALAR_INT):
             if output.tensor.numel() != 1:
                 raise ValueError("PER_ITERATION scalar output must contain one value")
-        entry = ProducerPlanBuilder().record_output(
+        entry = ProducerPlanEntry.from_output(
             output_id=semantics.output_id,
             output_spec=output_spec,
             output=output,
         )
-        return self.record_runtime.emit_output(
-            entry, self._record_metadata(ctx, semantics), output
+        return self.record_runtime._emit_prepared_output(
+            entry, self._record_metadata(ctx, semantics), output,
+            reservation_bytes=_align_up(output.tensor.numel() * output.tensor.element_size()),
         )
+
+    @staticmethod
+    def _resolved_output_bytes(
+        entry: ProducerPlanEntry, semantic: _ProducerSemantics,
+        packing: _PreparedPacking | None,
+    ) -> int:
+        if entry.transport_type is TransportType.IDENTITY:
+            return _align_up(prod(entry.input_shape) * entry.element_size)
+        if semantic.eager_nbytes is not None:
+            return _align_up(entry.reservation_upper_bytes)
+        if (entry.record_type is RecordType.PER_EXECUTION
+                and entry.transport_type is TransportType.SEGMENTED_PACK
+                and entry.output_shape and all(dim >= 0 for dim in entry.output_shape)
+                and entry.reservation_upper_bytes == prod(entry.output_shape) * entry.element_size):
+            # Explicit fixed-size ranges: offsets change, selected row count does not.
+            return _align_up(entry.reservation_upper_bytes)
+        if packing is None or not packing.global_counts.counts:
+            raise ValueError("packed outputs require current CPU packing metadata")
+        counts = packing.counts_for(semantic.tp_sequence_start, semantic.tp_sequence_length)
+        if entry.transport_type is TransportType.SEQ_PREFIX_PACK:
+            if len(entry.input_shape) < 2 or len(counts.counts) != entry.input_shape[1]:
+                raise ValueError("CPU valid-count length does not match packed input batch")
+            if any(value > entry.input_shape[0] for value in counts.counts):
+                raise ValueError("CPU valid count exceeds packed input sequence length")
+            if prod(entry.input_shape[2:]) * entry.element_size != entry.transport_args[0]:
+                raise ValueError("packed feature bytes do not match current tensor metadata")
+            if semantic.packed_size_fn is None:
+                raise RuntimeError("packed output has no bound sizing function")
+            return semantic.packed_size_fn(packing.global_counts.token_count, counts.token_count)
+        if entry.transport_type is TransportType.SEGMENTED_PACK:
+            return _align_up(counts.token_count * entry.transport_args[0])
+        if entry.transport_type is TransportType.PREFIX_STRIP:
+            return _align_up(sum(value > 0 for value in counts.counts) * entry.transport_args[0])
+        raise NotImplementedError(f"no CPU sizing contract for {entry.transport_type.value}")
 
     def prepare_replay_capacity_only(
         self,
         plan: ProducerPlan,
+        ctx: MegatronTrainingContext | None = None,
         *,
         plan_direction: HookPhase | str,
         live_direction: HookPhase | str,
         expected_plan: ProducerPlan | None = None,
     ) -> StepReservation:
-        entries, _ = self._select_replay_entries(
+        selected = self._select_replay_plan(
             plan,
             plan_direction=plan_direction,
             live_direction=live_direction,
             expected_plan=expected_plan,
         )
-        if not entries:
+        if not selected.entries:
             return StepReservation.SKIPPED
-        selected = ProducerPlan(entries)
-        capacities = self.engine.ring_capacities()
-        if (
-            selected.total_reservation_bytes > capacities.effective_bytes
-            or selected.task_count > capacities.task_entries
-        ):
+        # A backward preflight at its paired forward boundary uses that same
+        # microbatch's counts, not the last backward event from another batch.
+        packing = self._event_packing if ctx is None else self._prepare_packing(ctx)
+        total, _ = self._plan_state(selected).sizing.resolve(
+            (packing,) * len(selected.entries),
+        )
+        if self._plan_is_oversized(selected, total):
             return StepReservation.OVERSIZED
         return StepReservation.RESERVED
 
@@ -894,21 +1447,143 @@ class MegatronAdaptor:
         replay_ctx = self.current_context if ctx is None else ctx
         if replay_ctx is None:
             raise RuntimeError("Megatron DMI replay requires an active schedule event")
-        entries, semantics = self._select_replay_entries(
+        live = replay_ctx.direction if live_direction is None else live_direction
+        if ctx is None and expected_plan is None:
+            reservation = self._prepare_cached_replay(plan, replay_ctx, plan_direction, live)
+            if reservation is not None:
+                return reservation
+        selected = self._select_replay_plan(
             plan,
             plan_direction=plan_direction,
-            live_direction=(
-                replay_ctx.direction if live_direction is None else live_direction
-            ),
+            live_direction=live,
             expected_plan=expected_plan,
         )
-        if not entries:
+        if not selected.entries:
             return StepReservation.SKIPPED
-        selected = ProducerPlan(entries)
-        if self._plan_is_oversized(selected):
+        state = self._plan_state(selected)
+        packing = self._event_packing if ctx is None else self._prepare_packing(replay_ctx)
+        total, sizes = state.sizing.resolve((packing,) * len(selected.entries))
+        if self._plan_is_oversized(selected, total):
             return StepReservation.OVERSIZED
-        metadata = tuple(self._record_metadata(replay_ctx, item) for item in semantics)
-        return self.record_runtime.prepare_replay(selected, metadata)
+        metadata = tuple(self._record_metadata(replay_ctx, item) for item in state.semantics)
+        return self.record_runtime.prepare_replay(selected, metadata, reservation_bytes=sizes)
+
+    def _prepare_cached_replay(
+        self,
+        plan: ProducerPlan,
+        ctx: MegatronTrainingContext,
+        plan_direction: HookPhase | str,
+        live_direction: HookPhase | str,
+    ) -> StepReservation | None:
+        """Reuse one graph replay's reservation for replays that differ only in ids.
+
+        The first replay of each key runs the general path (selection,
+        sizing, capacity check, encoding) and keeps its
+        reservation items and descriptors as a native template; later replays
+        patch only the batch and microbatch ids. A template is kept and reused
+        only while every record gets invocation id 0, so recomputation replays
+        (ids >= 1) keep the general path. Returns None for the general path.
+        """
+        runtime = self.record_runtime
+        transport = getattr(runtime, "_transport", None)
+        if (
+            _MONITORING_DEBUG() or transport is None or transport.null_offload
+            or getattr(runtime, "_native_encode", None) is None
+        ):
+            return None
+        launcher = self._replay_template_launcher()
+        if launcher is None:
+            return None
+        key = (id(plan), self.normalize_direction(plan_direction),
+               self.normalize_direction(live_direction), ctx.model_id, ctx.phase,
+               ctx.attempt_id, ctx.dp_rank, ctx.shard_rank, ctx.token_start,
+               ctx.valid_counts, ctx.dataset_ids)
+        cached = self._replay_templates.get(key)
+        if cached is not None and cached[0] is plan:
+            _, result, template_id, counted_rows, allocations = cached
+            if result is StepReservation.OVERSIZED:
+                return result
+            batch, microbatch = ctx.global_batch_id, ctx.microbatch_id
+            if allocations:
+                allocator = self.invocation_allocator
+                calls = [dict(allocation, global_batch_id=int(batch), microbatch_id=int(microbatch))
+                         for allocation in allocations]
+                if not all(allocator.is_first(**call) for call in calls):
+                    return None
+                for call in calls:
+                    allocator.allocate(**call)
+            record_format = runtime._format
+            if record_format.count_records and ctx.attempt_id >= 0 and counted_rows:
+                counts = record_format._expected_records
+                count_key = (ctx.phase, batch, ctx.attempt_id)
+                counts[count_key] = counts.get(count_key, 0) + counted_rows
+            return StepReservation(launcher.submit(template_id, batch, microbatch))
+        # Miss: the general path's steps in its order (selection, sizing,
+        # capacity check, metadata, encoding, reservation items, submit). The
+        # template is registered before the submit, and only when every
+        # descriptor has rows with the expected id cells and every invocation
+        # id is 0; otherwise this replay is simply not cached.
+        selected = self._select_replay_plan(
+            plan, plan_direction=plan_direction, live_direction=live_direction,
+            expected_plan=None,
+        )
+        if not selected.entries:
+            return None
+        state = self._plan_state(selected)
+        total, sizes = state.sizing.resolve((ctx._packing,) * len(selected.entries))
+        if self._plan_is_oversized(selected, total):
+            self._remember_replay_template(key, (plan, StepReservation.OVERSIZED, None, 0, ()))
+            return StepReservation.OVERSIZED
+        self._invocation_log = []
+        try:
+            metadata = tuple(self._record_metadata(ctx, item) for item in state.semantics)
+        finally:
+            log, self._invocation_log = self._invocation_log, None
+        descriptors = tuple(runtime._encode_submission(item, entry)
+                            for item, entry in zip(metadata, selected.entries))
+        items = runtime._reservation_items(selected.entries, sizes)
+        batch, microbatch = ctx.global_batch_id, ctx.microbatch_id
+        if all(invocation_id == 0 for _, invocation_id in log) and all(
+            rows and common[4] == batch and common[6] == microbatch
+            for _, common, rows, _ in descriptors
+        ):
+            self._limit_templates()
+            template_id = launcher.add_template(
+                items, descriptors, transport._compiled_record_schema, 4, 6)
+            counted_rows = sum(
+                len(rows) for (_, _, rows, _), item in zip(descriptors, metadata)
+                if item.act_name != "iteration_attempt_status")
+            self._remember_replay_template(
+                key, (plan, StepReservation.RESERVED, template_id, counted_rows,
+                      tuple(allocation for allocation, _ in log)))
+        return StepReservation(runtime._combined_submit(items, descriptors, submit_oversized=False))
+
+    def _remember_replay_template(self, key: tuple, value: tuple) -> None:
+        self._limit_templates()
+        self._replay_templates[key] = value
+
+    def _limit_templates(self) -> None:
+        # Both dicts hold ids into the one native template list: clear all three.
+        if len(self._replay_templates) >= 4096 or len(self._emit_templates) >= 4096:
+            self._replay_templates.clear()
+            self._emit_templates.clear()
+            launcher = self._replay_launcher
+            if launcher is not None and launcher is not _MISSING:
+                launcher.clear_templates()
+
+    def _replay_template_launcher(self) -> Any:
+        if self._replay_launcher is _MISSING:
+            engine = getattr(getattr(self.record_runtime, "_transport", None), "_ring_engine", None)
+            launcher_type = None
+            if engine is not None:
+                launcher_type = getattr(_native_extension(), "RecordTemplates", None)
+                if launcher_type is None:
+                    raise RuntimeError(
+                        "DMI native extension has no RecordTemplates: the installed DMI "
+                        "does not match this Megatron integration"
+                    )
+            self._replay_launcher = None if engine is None else launcher_type(engine)
+        return self._replay_launcher
 
     def prepare_full_iteration_replay(
         self,
@@ -925,45 +1600,66 @@ class MegatronAdaptor:
         self._validate_full_iteration_contexts(plan, contexts)
         if not plan.entries:
             return StepReservation.SKIPPED
-        if self._plan_is_oversized(plan.producer_plan):
+        prepared = {}
+        packings = []
+        for ctx in contexts:
+            key = (ctx.model_id, ctx.phase, ctx.global_batch_id, ctx.attempt_id, ctx.microbatch_id)
+            packing = prepared.get(key)
+            if packing is None:
+                packing = prepared[key] = self._prepare_packing(ctx)
+            elif packing.global_counts.counts != tuple(ctx.valid_counts):
+                raise ValueError("full-iteration contexts disagree on one microbatch's valid counts")
+            packings.append(packing)
+        total, sizes = plan._sizing.resolve(packings)
+        if self._plan_is_oversized(plan.producer_plan, total):
             return StepReservation.OVERSIZED
         metadata = tuple(
             self._record_metadata(ctx, semantic)
             for ctx, semantic in zip(contexts, plan._semantics)
         )
-        return self.record_runtime.prepare_replay(plan.producer_plan, metadata)
+        return self.record_runtime.prepare_replay(
+            plan.producer_plan, metadata, reservation_bytes=sizes,
+        )
 
-    def _plan_is_oversized(self, plan: ProducerPlan) -> bool:
+    def _plan_is_oversized(self, plan: ProducerPlan, total_bytes: int) -> bool:
         capacities = self.engine.ring_capacities()
         return bool(
-            plan.total_reservation_bytes > capacities.effective_bytes
+            total_bytes > capacities.effective_bytes
             or plan.task_count > capacities.task_entries
         )
 
-    def _select_replay_entries(
+    @staticmethod
+    def _prepare_packing(ctx: MegatronTrainingContext) -> _PreparedPacking:
+        return ctx._packing
+
+    def _select_replay_plan(
         self,
         plan: ProducerPlan,
         *,
         plan_direction: HookPhase | str,
         live_direction: HookPhase | str,
         expected_plan: ProducerPlan | None,
-    ) -> tuple[tuple[ProducerPlanEntry, ...], tuple[_ProducerSemantics, ...]]:
+    ) -> ProducerPlan:
         self._validate_replay_plan(plan, expected_plan=expected_plan)
         semantics = self._plan_semantics(plan)
         planned = self.normalize_direction(plan_direction)
         live = self.normalize_direction(live_direction)
         if planned is live:
-            return plan.entries, semantics
+            return plan
         if planned is HookPhase.FWD and live is HookPhase.BWD:
+            state = self._plan_state(plan)
+            key = (planned, live)
+            if key in state.selected:
+                return state.selected[key]
             selected = tuple(
                 (entry, semantic)
                 for entry, semantic in zip(plan.entries, semantics)
                 if not semantic.suppress_recompute
             )
-            return (
-                tuple(item[0] for item in selected),
-                tuple(item[1] for item in selected),
-            )
+            subset = ProducerPlan(tuple(item[0] for item in selected))
+            self._remember_plan(subset, tuple(item[1] for item in selected))
+            state.selected[key] = subset
+            return subset
         raise RuntimeError(
             "Megatron DMI local CUDA graph direction mismatch: "
             f"captured={planned.name.lower()} live={live.name.lower()}"
@@ -1021,25 +1717,36 @@ class MegatronAdaptor:
         ctx: MegatronTrainingContext,
         semantic: _ProducerSemantics,
     ) -> MegatronRecordMetadata:
-        required_fields = required_record_metadata_fields(
-            record_type=semantic.record_type,
-            need_token_range=semantic.need_token_range,
-            transport_type=semantic.transport_type,
-            dynamic_dataset_provenance=bool(ctx.dataset_ids),
-        )
+        if semantic.requires_valid_count is not None:
+            needs_counts = semantic.requires_valid_count
+            needs_datasets = semantic.record_type is RecordType.PER_SAMPLE and bool(ctx.dataset_ids)
+        else:
+            required_fields = required_record_metadata_fields(
+                record_type=semantic.record_type,
+                need_token_range=semantic.need_token_range,
+                transport_type=semantic.transport_type,
+                dynamic_dataset_provenance=bool(ctx.dataset_ids),
+            )
+            needs_counts = MegatronMetadataField.VALID_COUNT in required_fields
+            needs_datasets = MegatronMetadataField.DATASET_ID in required_fields
         if semantic.record_type is RecordType.PER_SAMPLE:
-            dp_rank = int(ctx.dp_rank)
+            dp_rank = ctx.dp_rank
             valid_counts = (
-                tuple(int(value) for value in ctx.valid_counts)
-                if MegatronMetadataField.VALID_COUNT in required_fields
+                ctx._packing.counts_for(
+                    semantic.tp_sequence_start, semantic.tp_sequence_length,
+                ).counts
+                if needs_counts
                 else ()
             )
             dataset_ids = (
-                tuple(int(value) for value in ctx.dataset_ids)
-                if MegatronMetadataField.DATASET_ID in required_fields
+                ctx.dataset_ids
+                if needs_datasets
                 else ()
             )
-            token_start = int(ctx.token_start) if semantic.need_token_range else 0
+            token_start = ctx.token_start if semantic.need_token_range else 0
+            if semantic.tp_sequence_start is not None:
+                if semantic.need_token_range:
+                    token_start += semantic.tp_sequence_start
         else:
             if semantic.record_dp_rank is None:
                 raise RuntimeError("non-sample record is missing its semantic DP rank")
@@ -1048,11 +1755,11 @@ class MegatronAdaptor:
             dataset_ids = ()
             token_start = -1 if semantic.record_type is RecordType.PER_EXECUTION else 0
         shard_rank = (
-            int(ctx.shard_rank)
+            ctx.shard_rank
             if semantic.record_shard_rank is None
             else int(semantic.record_shard_rank)
         )
-        model_id = self.model_id if ctx.model_id is None else str(ctx.model_id)
+        model_id = self.model_id if ctx.model_id is None else ctx.model_id
         invocation_id = self._allocate_invocation_id(
             ctx,
             semantic=semantic,
@@ -1061,20 +1768,20 @@ class MegatronAdaptor:
             token_start=token_start,
             model_id=model_id,
         )
-        return MegatronRecordMetadata(
+        return MegatronRecordMetadata._from_normalized(
             model_id=model_id,
             act_name=semantic.act_name,
             direction=semantic.record_direction,
-            phase=str(ctx.phase),
-            global_batch_id=int(ctx.global_batch_id),
+            phase=ctx.phase,
+            global_batch_id=ctx.global_batch_id,
             dp_rank=dp_rank,
-            microbatch_id=int(ctx.microbatch_id),
+            microbatch_id=ctx.microbatch_id,
             layer_no=int(semantic.layer_no),
             shard_rank=shard_rank,
             token_start=token_start,
             valid_counts=valid_counts,
             dataset_ids=dataset_ids,
-            attempt_id=int(ctx.attempt_id),
+            attempt_id=ctx.attempt_id,
             invocation_id=invocation_id,
         )
 
@@ -1095,7 +1802,7 @@ class MegatronAdaptor:
             or ctx.phase != "train"
         ):
             return 0
-        return allocator.allocate(
+        allocation = dict(
             model_id=model_id,
             phase=str(ctx.phase),
             global_batch_id=int(ctx.global_batch_id),
@@ -1109,6 +1816,10 @@ class MegatronAdaptor:
             token_start=token_start,
             record_type=semantic.record_type,
         )
+        invocation_id = allocator.allocate(**allocation)
+        if self._invocation_log is not None:
+            self._invocation_log.append((allocation, invocation_id))
+        return invocation_id
 
     def _producer_semantics(
         self,
@@ -1134,6 +1845,23 @@ class MegatronAdaptor:
                 if hook_phase is HookPhase.ITERATION
                 else hook_phase.name.lower()
             ),
+            tp_sequence_start=configured.tp_sequence_start,
+            tp_sequence_length=configured.tp_sequence_length,
+            packed_size_fn=(
+                _make_packed_size_fn(
+                    int(output_spec.feature_bytes), local=configured.tp_sequence_start is not None,
+                ) if output_spec.transport_type is TransportType.SEQ_PREFIX_PACK else None
+            ),
+            eager_nbytes=next(output.eager_nbytes for output in configured.policy.outputs
+                              if output.name == output_spec.name),
+            eager_transport_args=ProducerPlanBuilder._transport_args(output_spec),
+            requires_valid_count=(MegatronMetadataField.VALID_COUNT in
+                required_record_metadata_fields(
+                    record_type=configured.policy.record_type,
+                    need_token_range=bool(configured.policy.need_token_range),
+                    transport_type=output_spec.transport_type,
+                    dynamic_dataset_provenance=False,
+                )),
         )
 
     def _remember_plan(
@@ -1143,15 +1871,28 @@ class MegatronAdaptor:
     ) -> None:
         if len(plan.entries) != len(semantics):
             raise ValueError("producer plan semantic count mismatch")
-        self._plan_semantics_by_id[id(plan)] = tuple(semantics)
+        key = id(plan)
+        adaptor_ref = weakref.ref(self)
+
+        def released(plan_ref):
+            adaptor = adaptor_ref()
+            if adaptor is not None:
+                state = adaptor._plan_states_by_id.get(key)
+                if state is not None and state.owner is plan_ref:
+                    del adaptor._plan_states_by_id[key]
+
+        self._plan_states_by_id[key] = _CapturedPlanState(
+            weakref.ref(plan, released), tuple(semantics), _CapturedSizing(plan.entries, semantics),
+        )
+
+    def _plan_state(self, plan: ProducerPlan) -> _CapturedPlanState:
+        state = self._plan_states_by_id.get(id(plan))
+        if state is None or state.owner() is not plan:
+            raise RuntimeError("Megatron producer plan is not owned by this adaptor")
+        return state
 
     def _plan_semantics(self, plan: ProducerPlan) -> tuple[_ProducerSemantics, ...]:
-        semantics = self._plan_semantics_by_id.get(id(plan))
-        if semantics is None:
-            # Subsets are constructed only immediately before a public runtime
-            # call; persistent replay plans must originate from this adaptor.
-            raise RuntimeError("Megatron producer plan is not owned by this adaptor")
-        return semantics
+        return self._plan_state(plan).semantics
 
     def _configured_hook(self, hook: HookPointV1) -> _ConfiguredHook:
         configured = self._configured_by_hook.get(id(hook))
@@ -1223,6 +1964,7 @@ class MegatronAdaptor:
         metadata_context: DMIMetadataContext,
         scope_id: int,
         phase: HookPhase,
+        policy: MegatronHookSpec,
     ) -> None:
         if phase not in (HookPhase.FWD, HookPhase.BWD):
             raise ValueError("valid-count metadata requires an FWD or BWD hook phase")
@@ -1230,8 +1972,22 @@ class MegatronAdaptor:
         setattr(
             hook,
             f"valid_count_{direction}",
-            metadata_context.current("valid_count", direction, scope_id),
+            metadata_context.current(
+                (
+                    "tp_seq_sharded_valid_count"
+                    if policy.shard_policy is ShardPolicy.TP_SEQUENCE_SHARDED
+                    else "valid_count"
+                ),
+                direction,
+                scope_id,
+            ),
         )
+        if any(output.transport_type is TransportType.SEQ_PREFIX_PACK for output in policy.outputs):
+            prefix_name = metadata_context.register_valid_count_prefix(
+                tp_local=policy.shard_policy is ShardPolicy.TP_SEQUENCE_SHARDED,
+            )
+            setattr(hook, f"valid_count_prefix_{direction}",
+                    metadata_context.current(prefix_name, direction, scope_id))
 
     @staticmethod
     def _bind_segment_context(
@@ -1254,33 +2010,132 @@ class MegatronAdaptor:
         self,
         hook: HookPointV1,
         physical: HookSpecV1,
+        *,
+        policy: MegatronHookSpec,
+        tp_sequence_start: int | None,
+        tp_sequence_length: int | None,
     ) -> Any:
         original = physical.preprocess
+        sequence_sharded = policy.shard_policy is ShardPolicy.TP_SEQUENCE_SHARDED
         if not any(
             item.transport_type in (
                 TransportType.SEQ_PREFIX_PACK,
                 TransportType.SEGMENTED_PACK,
             )
             for item in physical.outputs
-        ):
+        ) and not sequence_sharded:
             return original
 
+        sequence_parallel_enabled = False
+        global_sequence_length = None
+        if sequence_sharded:
+            distributed_info = getattr(hook, "megatron_distributed_info", None)
+            if not isinstance(distributed_info, MegatronDistributedInfo):
+                raise TypeError(
+                    "TP_SEQUENCE_SHARDED hook requires MegatronDistributedInfo"
+                )
+            sequence_parallel_enabled = bool(
+                distributed_info.sequence_parallel_enabled
+            )
+            global_sequence_length = self.dims.get(
+                DimSpec.SEQ, self.dims.get(DimSpec.SEQ.value)
+            )
+            assert tp_sequence_start is not None
+            assert tp_sequence_length is not None
+        # TP=1: the local interval is the whole sequence, so narrow is a no-op.
+        full_sequence = (
+            sequence_sharded and int(tp_sequence_start) == 0
+            and global_sequence_length is not None
+            and int(tp_sequence_length) == int(global_sequence_length)
+        )
+
         def preprocess(*inputs: Any) -> Any:
+            adjusted_inputs = inputs
+            if sequence_sharded:
+                if not inputs or not isinstance(inputs[0], torch.Tensor):
+                    raise TypeError(
+                        "TP_SEQUENCE_SHARDED preprocessing requires a Tensor input"
+                    )
+                input_tensor = inputs[0]
+                expected_length = (
+                    int(tp_sequence_length)
+                    if sequence_parallel_enabled
+                    else int(global_sequence_length)
+                )
+                if input_tensor.dim() < 2 or int(input_tensor.shape[0]) != expected_length:
+                    raise ValueError(
+                        "TP_SEQUENCE_SHARDED input has the wrong sequence dimension: "
+                        f"expected {expected_length}, got "
+                        f"{tuple(int(value) for value in input_tensor.shape)}"
+                    )
+                if not sequence_parallel_enabled and not full_sequence:
+                    input_tensor = input_tensor.narrow(
+                        0, int(tp_sequence_start), int(tp_sequence_length)
+                    )
+                adjusted_inputs = (input_tensor, *inputs[1:])
             raw = (
-                original(*inputs)
+                original(*adjusted_inputs)
                 if original is not None
-                else inputs[0] if len(physical.outputs) == 1 and len(inputs) == 1 else inputs
+                else adjusted_inputs[0]
+                if len(physical.outputs) == 1 and len(adjusted_inputs) == 1
+                else adjusted_inputs
             )
             values = [raw] if len(physical.outputs) == 1 else list(raw)
             if len(values) != len(physical.outputs):
                 raise ValueError("Megatron hook preprocessing output count mismatch")
+            enrich = (self._enrich_eager_output
+                      if self.hook_runtime.mode is HookRuntimeMode.EAGER_IMMEDIATE
+                      and not self.hook_runtime.te_capture_session_active
+                      else self._enrich_output)
             enriched = [
-                self._enrich_output(hook, spec, value)
+                enrich(hook, spec, value)
                 for spec, value in zip(physical.outputs, values)
             ]
             return enriched[0] if len(enriched) == 1 else tuple(enriched)
 
         return preprocess
+
+    def _packed_meta(self, hook: HookPointV1) -> tuple[torch.Tensor, torch.Tensor]:
+        """(valid_count, prefix) device tensors for an eager packed producer."""
+        info = self._eager_packed_info[id(hook)]
+        microbatch = self._direct_packed_microbatch
+        if microbatch is not None:
+            context = self._metadata_context
+            if microbatch in context._direct_microbatches:
+                return (context.direct_count(info[2], microbatch),
+                        context.direct_count(info[3], microbatch))
+            return (context.source_view(info[2], microbatch),
+                    context.source_view(info[3], microbatch))
+        valid = getattr(hook, info[0], None)
+        prefix = getattr(hook, info[1], None)
+        if valid is not info[4] or prefix is not info[5]:
+            # Validate once per bound tensor object, not per call.
+            if not isinstance(valid, torch.Tensor) or valid.dtype is not torch.int64:
+                raise TypeError("SEQ_PREFIX_PACK requires int64 valid-count context")
+            if prefix is None:
+                raise RuntimeError(
+                    "SEQ_PREFIX_PACK requires a metadata-owned valid-count prefix"
+                )
+            if not isinstance(prefix, torch.Tensor):
+                raise TypeError("HookOutput producer metadata must contain only tensors")
+            info[4], info[5] = valid, prefix
+        return valid, prefix
+
+    def _enrich_eager_output(
+        self, hook: HookPointV1, spec: TransportSpec, value: Any,
+    ) -> Any:
+        # A bare tensor has no producer metadata to validate/preserve. Build
+        # its final wrapper once. Tuple/custom metadata follows the old path.
+        if isinstance(value, torch.Tensor) and spec.transport_type is TransportType.SEQ_PREFIX_PACK:
+            if id(hook) in self._eager_packed_info:
+                return HookOutput._trusted(value, self._packed_meta(hook))
+            valid = self._current_valid_count(hook)
+            direction = self._hook_phase(hook).name.lower()
+            prefix = getattr(hook, f"valid_count_prefix_{direction}", None)
+            if prefix is None:
+                raise RuntimeError("SEQ_PREFIX_PACK requires a metadata-owned valid-count prefix")
+            return HookOutput(value, (valid, prefix))
+        return self._enrich_output(hook, spec, value)
 
     def _enrich_output(
         self,
@@ -1297,22 +2152,26 @@ class MegatronAdaptor:
         else:
             raise TypeError("Megatron hook output must begin with a Tensor")
         if spec.transport_type is TransportType.SEQ_PREFIX_PACK:
+            if id(hook) in self._eager_packed_info:
+                return HookOutput(output.tensor, self._packed_meta(hook))
             valid = self._current_valid_count(hook)
-            prefix = getattr(hook, "_dmi_valid_prefix_sum", None)
-            needed = int(valid.numel()) + 1
-            if (
-                prefix is None
-                or prefix.device != valid.device
-                or prefix.dtype != valid.dtype
-                or prefix.numel() != needed
-            ):
-                prefix = torch.empty(needed, dtype=valid.dtype, device=valid.device)
-                hook._dmi_valid_prefix_sum = prefix
-            prefix[0].zero_()
-            torch.cumsum(valid, dim=0, out=prefix[1:])
+            direction = self._hook_phase(hook).name.lower()
+            prefix = getattr(hook, f"valid_count_prefix_{direction}", None)
+            if prefix is None:
+                raise RuntimeError("SEQ_PREFIX_PACK requires a metadata-owned valid-count prefix")
             return HookOutput(output.tensor, (valid, prefix))
         if spec.transport_type is TransportType.SEGMENTED_PACK:
-            starts, ends = self._current_segment_ranges(hook)
+            if output.producer_meta:
+                if len(output.producer_meta) != 2:
+                    raise ValueError("SEGMENTED_PACK requires explicit starts and ends")
+                starts, ends = output.producer_meta
+                if (starts.dtype != torch.int64 or ends.dtype != torch.int64
+                        or starts.ndim != 1 or ends.shape != starts.shape or starts.numel() == 0
+                        or starts.device != output.tensor.device or ends.device != output.tensor.device
+                        or not starts.is_contiguous() or not ends.is_contiguous()):
+                    raise ValueError("SEGMENTED_PACK ranges must be matching contiguous int64 vectors")
+            else:
+                starts, ends = self._current_segment_ranges(hook)
             return HookOutput(output.tensor, (starts, ends))
         return output
 

@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 from typing import Any
 
+import pytest
 import torch
 
 from dmi.api.v1 import (
@@ -91,6 +92,27 @@ def _rows(path) -> list[dict[str, Any]]:
     ]
 
 
+def test_payload_slice_and_entry_bytes_reuse_dtype_size(monkeypatch):
+    record_format = MegatronRecordFormat("training")
+    entries = [ProducerPlanBuilder().record_output(
+        output_id=1 << 16, output_spec=TransportSpec("x"),
+        output=HookOutput(torch.empty(2, 3, dtype=dtype)),
+    ) for dtype in (torch.bfloat16, torch.float32)]
+    for entry in entries:
+        assert entry.element_size in (2, 4)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("format allocated a scalar tensor after warmup")
+
+    monkeypatch.setattr(torch, "empty", forbidden)
+    for entry in entries * 3:
+        assert record_format._entry_bytes(entry) == 6 * entry.element_size
+        payload, _, _ = record_format._sample_payload_slice(
+            entry, sample_index=1, valid_count=1, packed_offset=0, active_index=0)
+        assert payload.offset_bytes == 3 * entry.element_size
+        assert payload.nbytes == 3 * entry.element_size
+
+
 def test_required_record_metadata_fields_are_output_specific():
     def fields(
         transport_type: TransportType,
@@ -169,7 +191,8 @@ def test_megatron_file_sink_writes_training_rows(tmp_path):
     assert [row["dataset_id"] for row in rows] == [4, 9]
     assert [row["token_end"] for row in rows] == [14, 12]
     assert rows[0]["phase"] == "train"
-    assert rows[0]["schema_version"] == 2
+    assert rows[0]["schema_version"] == 3
+    assert rows[0]["producer_rank"] == 0
     assert rows[0]["attempt_id"] == 2
     assert rows[0]["invocation_id"] == 3
     assert rows[0]["shape"] == [3]
@@ -306,7 +329,13 @@ def test_megatron_file_sink_writes_seq_prefix_pack_rows(tmp_path):
     )
 
 
-def test_megatron_file_sink_writes_loss_summary_scalar_rows(tmp_path):
+@pytest.mark.parametrize(
+    ("valid_counts", "sample_indices", "token_ends"),
+    [((), [0, 1], [1, 1]), ((3, 2), [0, 1], [3, 2]), ((0, 2), [1], [2])],
+)
+def test_megatron_file_sink_writes_loss_summary_scalar_rows(
+    tmp_path, valid_counts, sample_indices, token_ends
+):
     sink = MegatronTestFileSink(tmp_path, rank=0)
     _emit(
         sink,
@@ -340,7 +369,7 @@ def test_megatron_file_sink_writes_loss_summary_scalar_rows(tmp_path):
             layer_no=-1,
             shard_rank=0,
             token_start=0,
-            valid_counts=(3, 2),
+            valid_counts=valid_counts,
             dataset_ids=(5, 6),
         ),
         torch.tensor([[1.25], [2.5]], dtype=torch.float32),
@@ -349,15 +378,17 @@ def test_megatron_file_sink_writes_loss_summary_scalar_rows(tmp_path):
     sink.close()
 
     rows = _rows(tmp_path / "rank000" / "scalar_float_rows.jsonl")
-    assert [row["value"] for row in rows] == [1.25, 2.5]
-    assert [row["dataset_id"] for row in rows] == [5, 6]
-    assert [row["token_end"] for row in rows] == [1, 1]
+    assert [row["sample_index"] for row in rows] == sample_indices
+    assert [row["value"] for row in rows] == [[1.25, 2.5][i] for i in sample_indices]
+    assert [row["dataset_id"] for row in rows] == [[5, 6][i] for i in sample_indices]
+    assert [row["token_end"] for row in rows] == token_ends
     assert all(row["act_name"] == "lm_per_sample_loss" for row in rows)
 
     int_rows = _rows(tmp_path / "rank000" / "scalar_int_rows.jsonl")
-    assert [row["value"] for row in int_rows] == [3, 2]
-    assert [row["dataset_id"] for row in int_rows] == [5, 6]
-    assert [row["token_end"] for row in int_rows] == [1, 1]
+    assert [row["sample_index"] for row in int_rows] == sample_indices
+    assert [row["value"] for row in int_rows] == [[3, 2][i] for i in sample_indices]
+    assert [row["dataset_id"] for row in int_rows] == [[5, 6][i] for i in sample_indices]
+    assert [row["token_end"] for row in int_rows] == token_ends
     assert all(
         row["act_name"] == "lm_per_sample_loss_token_count"
         for row in int_rows
@@ -425,13 +456,13 @@ def test_megatron_file_sink_writes_packed_loss_summary_scalar_rows(tmp_path):
     float_rows = _rows(tmp_path / "rank000" / "scalar_float_rows.jsonl")
     assert [row["sample_index"] for row in float_rows] == [0, 1]
     assert [row["dataset_id"] for row in float_rows] == [5, 6]
-    assert [row["token_end"] for row in float_rows] == [1, 1]
+    assert [row["token_end"] for row in float_rows] == [4, 2]
     assert [row["value"] for row in float_rows] == [1.25, 2.5]
 
     int_rows = _rows(tmp_path / "rank000" / "scalar_int_rows.jsonl")
     assert [row["sample_index"] for row in int_rows] == [0, 1]
     assert [row["dataset_id"] for row in int_rows] == [5, 6]
-    assert [row["token_end"] for row in int_rows] == [1, 1]
+    assert [row["token_end"] for row in int_rows] == [4, 2]
     assert [row["value"] for row in int_rows] == [4, 2]
 
 
@@ -615,3 +646,46 @@ def test_megatron_file_sink_rejects_invalid_eval_boundary(tmp_path):
         assert "phase must be valid or test" in str(exc)
     else:
         raise AssertionError("MegatronTestFileSink should reject train eval boundary")
+
+
+@pytest.mark.parametrize("layout,values,cell_types", [
+    ("iteration_metadata", ("model-a", "train", 1, 1, 0, 1, 0, 1, 1, 3),
+     ("string", "string", "int64", "int64", "int32", "int32", "int32", "int32", "int32", "int64")),
+    ("phase_metadata", ("model-a", "valid", 1, 0, 1, "exit", 1, 3, 4),
+     ("string", "string", "int64", "int32", "int32", "string", "int64", "int64", "int64")),
+    ("topology_manifest", ("model-a", "{}"), ("string", "string")),
+])
+def test_megatron_file_sink_writes_host_metadata_rows(tmp_path, layout, values, cell_types):
+    sink = MegatronTestFileSink(tmp_path, rank=1)
+    schema = MegatronRecordFormat("training").schema
+    sink.configure_record_schema(schema)
+    sink.submit_record(layout, values, cell_types, nbytes=8)
+    sink.close()
+    names = [column.name for column in schema.layout(layout).columns]
+    assert _rows(tmp_path / "rank001" / f"{layout}.jsonl") == [dict(zip(names, values))]
+
+
+def test_megatron_file_sink_writes_capture_topology_rows(tmp_path):
+    sink = MegatronTestFileSink(tmp_path, rank=1)
+    sink.configure_record_schema(MegatronRecordFormat("training").schema)
+    layout_json = '[{"producer_rank":1}]'
+    sink.submit_record(
+        "capture_topology",
+        ("model-a", 1, 1, 2, 0, 0, 0, 64, layout_json),
+        ("string", "int32", "int32", "int32", "int32", "int32", "int32", "int64", "string"),
+        nbytes=32 + len(layout_json),
+    )
+    with pytest.raises(ValueError, match="cell types do not match"):
+        sink.submit_record(
+            "capture_topology",
+            ("model-a", 1, 1, 2, 0, 0, 0, 64, layout_json),
+            ("string",) * 9,
+            nbytes=32 + len(layout_json),
+        )
+    sink.close()
+
+    assert _rows(tmp_path / "rank001" / "capture_topology.jsonl") == [{
+        "model_id": "model-a", "producer_rank": 1, "tp_rank": 1, "tp_world_size": 2,
+        "pp_rank": 0, "dp_rank": 0, "cp_rank": 0, "vocab_partition_size": 64,
+        "weight_layout_json": layout_json,
+    }]

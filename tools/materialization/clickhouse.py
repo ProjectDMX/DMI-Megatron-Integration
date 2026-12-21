@@ -12,14 +12,11 @@ from typing import Any, Iterable, Sequence
 
 import torch
 
+from dmi_megatron_integration.materialization.reconstruction import ROW_KEYS, merge_token_means
 from tools.materialization.metrics import (
     coefficient_of_variation,
-    levenshtein,
     materialize_pathway_windows,
-    pairwise_distance_sum_blockwise,
-    paper_pathway_sequence,
     pathway_consistency,
-    pathway_tokens,
 )
 from dmi.api.v1 import CHClickhouseDriverReadOnly
 
@@ -32,11 +29,6 @@ LOSS_MEAN_ACT = "lm_per_sample_loss"
 LOSS_TOKEN_COUNT_ACT = "lm_per_sample_loss_token_count"
 ATTEMPT_STATUS_ACT = "iteration_attempt_status"
 DEFAULT_PATHWAY_WINDOWS = (20,)
-
-# Preserve the private names used by older analysis scripts while keeping the
-# implementations in the pure metrics module.
-_levenshtein = levenshtein
-_pairwise_distance_sum_blockwise = pairwise_distance_sum_blockwise
 
 TABLE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     "training_scalar": (
@@ -96,22 +88,6 @@ TABLE_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("mean_pathway_consistency", "Float64"),
         ("consistency_eps", "Float64"),
     ),
-    "pathway_edit_distance": (
-        ("model_id", "String"),
-        ("run_name", "String"),
-        ("phase", "LowCardinality(String)"),
-        ("training_iteration_id", "UInt64"),
-        ("dataset_id", "Int32"),
-        ("window_size_iterations", "UInt16"),
-        ("effective_window_size_iterations", "UInt16"),
-        ("window_start_iteration", "UInt64"),
-        ("window_end_iteration", "UInt64"),
-        ("sample_count", "UInt32"),
-        ("pair_count", "UInt64"),
-        ("pathway_edit_distance_sum", "Float64"),
-        ("mean_pathway_edit_distance", "Nullable(Float64)"),
-        ("pathway_threshold", "Float64"),
-    ),
 }
 
 TABLE_ORDER_BY = {
@@ -123,10 +99,6 @@ TABLE_ORDER_BY = {
     "expert_load_summary": "(model_id, run_name, phase, layer_id, training_iteration_id)",
     "router_entropy": "(model_id, run_name, phase, layer_id, training_iteration_id)",
     "pathway_consistency": (
-        "(model_id, run_name, phase, dataset_id, "
-        "window_size_iterations, training_iteration_id)"
-    ),
-    "pathway_edit_distance": (
         "(model_id, run_name, phase, dataset_id, "
         "window_size_iterations, training_iteration_id)"
     ),
@@ -158,7 +130,6 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--expected-train-iters", type=int, default=0)
     parser.add_argument("--materialize-pathways", action="store_true")
     parser.add_argument("--pathway-window-size", action="append", type=int, default=None)
-    parser.add_argument("--pathway-threshold", type=float, default=0.7)
     parser.add_argument("--consistency-eps", type=float, default=1e-8)
     parser.add_argument("--expected-layer-count", type=int, default=16)
     parser.add_argument("--expected-expert-count", type=int, default=64)
@@ -314,7 +285,7 @@ def _create_tables(
         "router_entropy",
     )
     if include_pathways:
-        tables += ("pathway_consistency", "pathway_edit_distance")
+        tables += ("pathway_consistency",)
     if drop_existing:
         for table in tables:
             client.execute(f"DROP TABLE IF EXISTS {_q(processed_db)}.{_q(table)}")
@@ -577,6 +548,29 @@ def _materialize_iteration_loss_from_samples(
     return out
 
 
+def _merge_tensor_parallel_shards(shards):
+    """Merge one sample's per-TP-shard means, weighted by token count.
+
+    ``shards`` holds ``(shard_rank, token_start, token_end, value)``. A single
+    row is returned unchanged; with several, rows holding no tokens of the
+    sample are dropped before the token-weighted merge. Returns the shard rank
+    of the first token interval and the merged value.
+    """
+    if len(shards) == 1:
+        return shards[0][0], shards[0][3]
+    nonempty = sorted((shard for shard in shards if shard[2] > shard[1]), key=lambda shard: shard[1])
+    if not nonempty:
+        raise RuntimeError("Tensor-parallel router shards hold no tokens of the sample")
+    (merged,), = merge_token_means([
+        {name: 0 for name in ROW_KEYS} | {
+            "token_start": start, "token_end": end, "value": value,
+            "producer_rank": shard_rank, "shard_rank": shard_rank,
+        }
+        for shard_rank, start, end, value in nonempty
+    ])
+    return nonempty[0][0], merged["value"]
+
+
 def _materialize_router_entropy(rows: list[tuple[Any, ...]], args: argparse.Namespace):
     entropy_rows = [
         row for row in rows if str(_decode_cell(row[0])) == ROUTER_ENTROPY_ACT
@@ -587,8 +581,8 @@ def _materialize_router_entropy(rows: list[tuple[Any, ...]], args: argparse.Name
             "Router-entropy materialization requires FWD-only raw rows; "
             f"got directions={sorted(directions)}"
         )
-    grouped: dict[tuple[str, int, int], list[float]] = defaultdict(list)
     seen: set[tuple[Any, ...]] = set()
+    shards_by_sample: dict[tuple[Any, ...], list[tuple[int, int, int, float]]] = defaultdict(list)
     for row in entropy_rows:
         phase = str(_decode_cell(row[2]))
         gid = int(row[3])
@@ -601,7 +595,13 @@ def _materialize_router_entropy(rows: list[tuple[Any, ...]], args: argparse.Name
             raise RuntimeError(
                 f"Nonfinite router entropy at gid={gid}, layer={int(row[7])}: {value}"
             )
-        grouped[(phase, gid, int(row[7]))].append(value)
+        # One sample: every coordinate except shard_rank and its token range.
+        sample = (phase, gid, *(int(v) for v in row[4:8]), *(int(v) for v in row[11:14]))
+        shards_by_sample[sample].append((int(row[8]), int(row[9]), int(row[10]), value))
+    grouped: dict[tuple[str, int, int], list[float]] = defaultdict(list)
+    for sample, shards in shards_by_sample.items():
+        phase, gid, _dp, _microbatch, _sample_index, layer_no = sample[:6]
+        grouped[(phase, gid, layer_no)].append(_merge_tensor_parallel_shards(shards)[1])
     if not grouped:
         raise RuntimeError(f"Missing router entropy rows for act_name={ROUTER_ENTROPY_ACT!r}")
     out = []
@@ -740,7 +740,7 @@ def _read_router_probability_samples(
         SELECT
           direction, phase, global_batch_id, dp_rank, microbatch_id,
           sample_index, layer_no, shard_rank, attempt_id, invocation_id,
-          dataset_id, dtype, shape, bytes
+          dataset_id, dtype, shape, bytes, token_start, token_end
         FROM {_q(args.raw_db)}.{_q(args.raw_table)}
         WHERE model_id = %(model_id)s
           AND act_name = %(act_name)s
@@ -757,8 +757,8 @@ def _read_router_probability_samples(
             "phase": args.phase,
         },
     )
-    grouped: dict[
-        tuple[int, SampleCoordinate], dict[int, tuple[int, torch.Tensor]]
+    shards_by_sample: dict[
+        tuple[int, tuple[int, int, int], int], dict[int, tuple[int, int, int, torch.Tensor]]
     ] = defaultdict(dict)
     for row in rows:
         direction = str(_decode_cell(row[0]))
@@ -768,7 +768,9 @@ def _read_router_probability_samples(
                 f"Unexpected router-probability identity: direction={direction!r}, phase={phase!r}"
             )
         gid = int(row[2])
-        coordinate = (int(row[3]), int(row[4]), int(row[5]), int(row[7]))
+        sample = (int(row[3]), int(row[4]), int(row[5]))
+        shard_rank = int(row[7])
+        coordinate = sample + (shard_rank,)
         layer_no = int(row[6])
         dataset_id = int(row[10])
         if dataset_id < -1:
@@ -776,8 +778,8 @@ def _read_router_probability_samples(
                 f"Invalid router-probability dataset_id={dataset_id} at "
                 f"gid={gid}, sample={coordinate}, layer={layer_no}"
             )
-        layers = grouped[(gid, coordinate)]
-        if layer_no in layers:
+        shards = shards_by_sample[(gid, sample, layer_no)]
+        if shard_rank in shards:
             raise RuntimeError(
                 f"Duplicate router probability row for gid={gid}, sample={coordinate}, "
                 f"layer={layer_no}"
@@ -792,7 +794,22 @@ def _read_router_probability_samples(
             raise RuntimeError(
                 f"Router probability gid={gid}, layer={layer_no} is nonfinite or negative"
             )
-        layers[layer_no] = (dataset_id, tensor)
+        shards[shard_rank] = (int(row[14]), int(row[15]), dataset_id, tensor)
+
+    grouped: dict[
+        tuple[int, SampleCoordinate], dict[int, tuple[int, torch.Tensor]]
+    ] = defaultdict(dict)
+    for (gid, sample, layer_no), shards in shards_by_sample.items():
+        dataset_ids = {dataset_id for _start, _end, dataset_id, _tensor in shards.values()}
+        if len(dataset_ids) != 1:
+            raise RuntimeError(
+                f"Router sample gid={gid}, sample={sample}, layer={layer_no} has "
+                f"inconsistent dataset IDs across shards: {sorted(dataset_ids)}"
+            )
+        shard_rank, tensor = _merge_tensor_parallel_shards([
+            (rank, start, end, value) for rank, (start, end, _dataset, value) in shards.items()
+        ])
+        grouped[(gid, sample + (shard_rank,))][layer_no] = (dataset_ids.pop(), tensor)
 
     by_dataset_iteration: dict[
         DatasetIteration, list[tuple[SampleCoordinate, torch.Tensor]]
@@ -867,6 +884,33 @@ def _read_router_weight_state(
             "state_id": state_id,
         },
     )
+    if rows and str(_decode_cell(rows[0][13])).removeprefix("torch.") == "uint8":
+        from dmi_megatron_integration.materialization.reconstruction import merge_weight_shards
+        attempt = -1 if state_id == 0 else accepted_attempts.get(state_id)
+        if attempt is None:
+            raise RuntimeError(f"Weight iteration {state_id} has no accepted attempt")
+        topology = _raw_execute(client,
+            f"SELECT model_id, producer_rank, weight_layout_json FROM {_q(args.raw_db)}."
+            f"{_q(args.raw_table + '_capture_topology')} WHERE model_id = %(model_id)s",
+            {"model_id": args.model_id})
+        layout_rows = [dict(model_id=str(_decode_cell(r[0])), producer_rank=int(r[1]),
+                           weight_layout_json=_decode_cell(r[2])) for r in topology]
+        # Weight bindings use GLOBAL_RANK_SHARDED: shard_rank is the producer's
+        # global rank. Keep the query compatible with legacy payload schemas.
+        payload = [dict(model_id=args.model_id, act_name=ROUTER_WEIGHT_ACT,
+                       direction=str(_decode_cell(r[0])), phase=str(_decode_cell(r[1])),
+                       global_batch_id=int(r[2]), microbatch_id=int(r[4]), layer_no=int(r[6]),
+                       attempt_id=int(r[10]), invocation_id=int(r[11]), producer_rank=int(r[7]),
+                       value=_decode_tensor(r[13],r[14],r[15]))
+                   for r in rows if int(r[10]) == attempt]
+        merged, = merge_weight_shards(payload, layout_rows)
+        weights = {r.layer_no: r.value for r in merged}
+        if set(weights) != set(range(int(args.expected_layer_count))):
+            raise RuntimeError("Incomplete reconstructed router-weight layers")
+        expected = (int(args.expected_expert_count), int(args.expected_hidden_size))
+        if any(tuple(v.shape) != expected for v in weights.values()):
+            raise RuntimeError("Reconstructed router-weight shape differs from model")
+        return weights
     expected_attempt_id = 0 if state_id == 0 else accepted_attempts.get(state_id)
     if expected_attempt_id is None:
         raise RuntimeError(
@@ -950,7 +994,10 @@ def _latest_router_weight_state_id(
           AND phase = 'train'
           AND invocation_id = 0
           AND dataset_id = -1
-          AND global_batch_id < %(before_iteration)s
+          AND (
+            (global_batch_id = %(before_iteration)s AND dtype IN ('uint8', 'torch.uint8'))
+            OR (global_batch_id < %(before_iteration)s AND dtype NOT IN ('uint8', 'torch.uint8'))
+          )
           AND (
             (global_batch_id = 0 AND attempt_id = 0)
             OR (global_batch_id, attempt_id) IN ({_accepted_attempt_subquery(args)})
@@ -975,20 +1022,15 @@ def _materialize_pathway_windows(
     *,
     completed_iteration_ids: Sequence[int],
     consistency_by_dataset_iteration: dict[DatasetIteration, list[float]],
-    pathways_by_dataset_iteration: dict[
-        DatasetIteration, list[tuple[int, ...]]
-    ],
     window_sizes: Sequence[int],
-) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+) -> list[tuple[Any, ...]]:
     return materialize_pathway_windows(
         model_id=args.model_id,
         run_name=args.run_name,
         phase=args.phase,
         completed_iteration_ids=completed_iteration_ids,
         consistency_eps=float(args.consistency_eps),
-        pathway_threshold=float(args.pathway_threshold),
         consistency_by_dataset_iteration=consistency_by_dataset_iteration,
-        pathways_by_dataset_iteration=pathways_by_dataset_iteration,
         window_sizes=window_sizes,
     )
 
@@ -997,7 +1039,7 @@ def _materialize_pathways(
     client: Any,
     args: argparse.Namespace,
     accepted_attempts: dict[int, int],
-) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+) -> list[tuple[Any, ...]]:
     completed_iteration_ids = sorted(accepted_attempts)
     samples_by_dataset_iteration = _read_router_probability_samples(
         client,
@@ -1005,9 +1047,6 @@ def _materialize_pathways(
         completed_iteration_ids,
     )
     consistency_by_dataset_iteration: dict[DatasetIteration, list[float]] = {}
-    pathways_by_dataset_iteration: dict[
-        DatasetIteration, list[tuple[int, ...]]
-    ] = {}
 
     layers = list(range(int(args.expected_layer_count)))
     weights_by_iteration: dict[int, dict[int, torch.Tensor]] = {}
@@ -1039,21 +1078,11 @@ def _materialize_pathways(
             raise RuntimeError(f"Nonfinite pathway consistency at iteration {iteration}")
         consistency_by_dataset_iteration[(dataset_id, iteration)] = score_values
 
-        iteration_pathways = []
-        for sample_tensor in data:
-            layer_tokens = [
-                pathway_tokens(sample_tensor[layer_no], float(args.pathway_threshold))
-                for layer_no in layers
-            ]
-            iteration_pathways.append(paper_pathway_sequence(layer_tokens))
-        pathways_by_dataset_iteration[(dataset_id, iteration)] = iteration_pathways
-
     window_sizes = tuple(sorted(set(args.pathway_window_size or DEFAULT_PATHWAY_WINDOWS)))
     return _materialize_pathway_windows(
         args,
         completed_iteration_ids=completed_iteration_ids,
         consistency_by_dataset_iteration=consistency_by_dataset_iteration,
-        pathways_by_dataset_iteration=pathways_by_dataset_iteration,
         window_sizes=window_sizes,
     )
 
@@ -1141,8 +1170,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         or args.expected_samples_per_iteration <= 0
     ):
         raise ValueError("Expected expert, hidden, and sample counts must be positive")
-    if not 0.0 < args.pathway_threshold <= 1.0:
-        raise ValueError("--pathway-threshold must be in (0, 1]")
     if not math.isfinite(args.consistency_eps) or args.consistency_eps <= 0.0:
         raise ValueError("--consistency-eps must be finite and positive")
     if args.phase != "train":
@@ -1208,13 +1235,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             "router_entropy": router_entropy_rows,
         }
         if args.materialize_pathways:
-            consistency_rows, distance_rows = _materialize_pathways(
+            rows_by_table["pathway_consistency"] = _materialize_pathways(
                 client,
                 args,
                 accepted_attempts,
             )
-            rows_by_table["pathway_consistency"] = consistency_rows
-            rows_by_table["pathway_edit_distance"] = distance_rows
 
         if not args.drop_existing:
             _replace_run_rows(client, args, tables)

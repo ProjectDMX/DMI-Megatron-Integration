@@ -45,7 +45,7 @@ def _coordinates(
     token_start: int,
     token_end: int,
     dataset_id: int,
-    invocation_id: int = 2,
+    invocation_id: int = 0,
 ) -> tuple:
     return (
         "controlled-sp-etp",
@@ -73,7 +73,7 @@ def _router_row(
     sample_index: int,
     dataset_id: int,
     tensor: torch.Tensor,
-    invocation_id: int = 2,
+    invocation_id: int = 0,
 ) -> tuple[tuple, torch.Tensor]:
     return (
         _coordinates(
@@ -95,7 +95,7 @@ def _execution_row(
     *,
     shard_rank: int,
     tensor: torch.Tensor,
-    invocation_id: int = 2,
+    invocation_id: int = 0,
 ) -> tuple[tuple, torch.Tensor]:
     return (
         _coordinates(
@@ -112,7 +112,7 @@ def _execution_row(
     )
 
 
-def test_clickhouse_rows_restore_sp_coordinates_and_global_etp_expert_order() -> None:
+def _controlled_rows():
     ids_by_sample = (
         torch.tensor([[0], [1]], dtype=torch.int64),
         torch.tensor([[1], [0]], dtype=torch.int64),
@@ -129,7 +129,7 @@ def test_clickhouse_rows_restore_sp_coordinates_and_global_etp_expert_order() ->
                 sample_index=sample,
                 dataset_id=10 + sample,
                 tensor=ids_by_sample[sample],
-                invocation_id=2,
+                invocation_id=0,
             )
             for rank in (0, 1)
             for sample in (0, 1)
@@ -141,7 +141,7 @@ def test_clickhouse_rows_restore_sp_coordinates_and_global_etp_expert_order() ->
                 sample_index=sample,
                 dataset_id=10 + sample,
                 tensor=weights_by_sample[sample],
-                invocation_id=5,
+                invocation_id=0,
             )
             for rank in (0, 1)
             for sample in (0, 1)
@@ -151,7 +151,7 @@ def test_clickhouse_rows_restore_sp_coordinates_and_global_etp_expert_order() ->
                 "moe_inverse_map",
                 shard_rank=rank,
                 tensor=torch.tensor([0, 3, 1, 2], dtype=torch.int64),
-                invocation_id=7,
+                invocation_id=0,
             )
             for rank in (0, 1)
         ],
@@ -160,17 +160,21 @@ def test_clickhouse_rows_restore_sp_coordinates_and_global_etp_expert_order() ->
                 "moe_packed_weighted_output",
                 shard_rank=0,
                 tensor=torch.arange(1, 9, dtype=torch.float32).reshape(8, 1),
-                invocation_id=11,
+                invocation_id=0,
             ),
             _execution_row(
                 "moe_packed_weighted_output",
                 shard_rank=1,
                 tensor=(100 * torch.arange(1, 9, dtype=torch.float32)).reshape(8, 1),
-                invocation_id=11,
+                invocation_id=0,
             ),
         ],
     }
+    return rows_by_act
 
+
+def test_clickhouse_rows_restore_sp_coordinates_and_global_etp_expert_order() -> None:
+    rows_by_act = _controlled_rows()
     reconstructed = reconstruct_moe_clickhouse_rows(_manifest(), rows_by_act)
 
     assert len(reconstructed) == 1
@@ -197,11 +201,36 @@ def test_clickhouse_rows_restore_sp_coordinates_and_global_etp_expert_order() ->
             "moe_inverse_map",
             shard_rank=0,
             tensor=torch.tensor([0, 3, 1, 2], dtype=torch.int64),
-            invocation_id=99,
+            invocation_id=0,
         )
     )
     with pytest.raises(ValueError, match="Duplicate inverse-map row for producer 0"):
         reconstruct_moe_clickhouse_rows(_manifest(), rows_by_act)
+
+
+def _recomputed(rows):
+    """The same rows as retained recompute emits them (invocation_id 1)."""
+    return [(coordinates[:13] + (1,) + coordinates[14:], tensor) for coordinates, tensor in rows]
+
+
+@pytest.mark.parametrize("retained", [
+    ("router_topk_expert_ids", "router_topk_weights", "moe_inverse_map",
+     "moe_packed_weighted_output"),
+    ("moe_inverse_map",),
+])
+def test_clickhouse_rows_ignore_recomputed_rows(retained) -> None:
+    import copy
+    forward_only = _controlled_rows()
+    expected = reconstruct_moe_clickhouse_rows(_manifest(), forward_only)
+    with_recompute = copy.deepcopy(forward_only)
+    for name in retained:
+        with_recompute[name] = with_recompute[name] + _recomputed(with_recompute[name])
+    actual = reconstruct_moe_clickhouse_rows(_manifest(), with_recompute)
+    assert len(actual) == len(expected) == 1
+    torch.testing.assert_close(actual[0].source_domains[0].combined_output,
+                               expected[0].source_domains[0].combined_output)
+    assert actual[0].source_domains[0].token_coordinates == \
+        expected[0].source_domains[0].token_coordinates
 
 
 def test_clickhouse_rows_reject_inconsistent_tp_peer_sample_metadata() -> None:
@@ -302,3 +331,18 @@ def test_clickhouse_rows_reject_inconsistent_tp_sp_local_extents() -> None:
         ValueError, match="TP/SP peers disagree on local sequence extent"
     ):
         reconstruct_moe_clickhouse_rows(_manifest(), rows_by_act)
+
+
+def test_persisted_three_input_reconstruction_matches_four(monkeypatch):
+    original=reconstruct_moe_clickhouse_rows
+    def compare(manifest,rows):
+        result=original(manifest,rows)
+        positional=original(manifest,{k:v for k,v in rows.items() if k!='router_topk_weights'})
+        for left,right in zip(result,positional):
+            for a,b in zip(left.source_domains,right.source_domains):
+                assert b.selected_weights is None
+                assert a.token_coordinates==b.token_coordinates
+                torch.testing.assert_close(a.weighted_outputs,b.weighted_outputs)
+        return result
+    monkeypatch.setitem(globals(),'reconstruct_moe_clickhouse_rows',compare)
+    test_clickhouse_rows_restore_sp_coordinates_and_global_etp_expert_order()

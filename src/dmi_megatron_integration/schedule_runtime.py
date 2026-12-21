@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import sys
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 import torch
 
@@ -21,7 +22,7 @@ from .adapter import (
     MegatronTrainingContext,
 )
 from dmi.api.v1 import ProducerPlan, StepReservation
-from .hooks.specs import HookPhase
+from .hooks.specs import DimSpec, HookPhase, MegatronDistributedInfo
 from .records.format import (
     EVALUATION_BOUNDARY_CELL_TYPES,
     EVALUATION_BOUNDARY_LAYOUT_NAME,
@@ -30,7 +31,11 @@ from .records.format import (
 )
 
 
-_SCHEDULE_RESUME_STATE_VERSION = 1
+_SCHEDULE_RESUME_STATE_VERSION = 2
+_LAST_EVAL_ITERATION_FIELDS = {
+    "valid": "last_validation_training_iteration",
+    "test": "last_test_training_iteration",
+}
 
 
 @dataclass(frozen=True)
@@ -65,8 +70,16 @@ class MegatronScheduleRuntime:
         self.active = False
         self._ingested_microbatches: set[int] = set()
         self.adaptor: Any | None = None
+        self.record_format = None
+        self.producer_rank = 0
+        self._phase_expected_count = 0
+        self._count_records_before_capture = False
+        self._phase_global_start = 1
+        self._phase_global_end = 1
         self.global_batch_id = 0
         self.phase = "train"
+        self.phase_hook_selections_differ = False
+        self._eager_phase_warning_printed = False
         self.execution_order_id = 1
         self._phase_open = False
         self._phase_training_iteration_id = 1
@@ -80,8 +93,22 @@ class MegatronScheduleRuntime:
         self._full_iteration_capture_valid_counts: list[list[int] | None] | None = None
         self._full_iteration_metadata_preloaded = False
         self._logical_training_iteration_id: int | None = None
+        # Global batch id of the last finished training iteration, and whether
+        # the open train segment has begun one; exact-resume checkpoints are
+        # checked against them rather than against the current phase position.
+        self._last_finished_training_id: int | None = None
+        self._iteration_begun_in_phase = False
         self._active_attempt_id: int | None = None
         self._next_attempt_id = 0
+        self._d2h_windows_enabled = False
+        self._d2h_window_debug = False
+        self._d2h_window_fallback_entry_threshold = 1
+        self._d2h_window_signature: tuple[int, int, int, bool] | None = None
+        self._d2h_pending_signature: tuple[int, int, int, bool] | None = None
+        self._d2h_first_forward_open = False
+        self._d2h_restart_pattern = False
+        self._d2h_capture_entry_first_forward_open = False
+        self._d2h_window_definition_rejected = False
         self._attempt_statuses: dict[int, int] = {}
         self._flush_every_n_train_iters = 0
         self._iteration_flush_callback: Callable[[], None] | None = None
@@ -103,10 +130,105 @@ class MegatronScheduleRuntime:
             "valid": 0,
             "test": 0,
         }
+        # (training iteration, eval_index) of the last pass entered per evaluation phase.
+        self._last_eval_pass: dict[str, tuple[int, int] | None] = {"valid": None, "test": None}
 
     @property
     def current_attempt_id(self) -> int:
         return 0 if self._active_attempt_id is None else int(self._active_attempt_id)
+
+    def configure_d2h_windows(self, *, enabled: bool, debug: bool = False,
+                             fallback_entry_threshold: int = 1) -> None:
+        """Configure the recurring-window opt-in at engine startup."""
+        if not enabled:
+            self.interrupt_d2h_tail()
+        self._d2h_windows_enabled = bool(enabled)
+        self._d2h_window_debug = bool(debug)
+        self._d2h_window_fallback_entry_threshold = fallback_entry_threshold
+
+    @property
+    def d2h_windows_active(self) -> bool:
+        # Keep publishing after terminal fallback; core ignores window grants
+        # there. The signature also prevents publication before a definition.
+        return (self._d2h_windows_enabled and self.phase == "train"
+                and self._d2h_window_signature is not None)
+
+    def prepare_d2h_windows(self, pp_size: int, pp_rank: int, num_microbatches: int,
+                            *, continuous_tail: bool = True) -> None:
+        """Install a pattern before the schedule, only when its signature changes."""
+        if (not self._d2h_windows_enabled or self.phase != "train"
+                or self._d2h_window_definition_rejected):
+            return
+        signature = (int(pp_size), int(pp_rank), int(num_microbatches),
+                     bool(continuous_tail and pp_rank > 0))
+        if signature == self._d2h_window_signature and not self._d2h_restart_pattern:
+            self._d2h_pending_signature = None
+            return
+        if self._d2h_first_forward_open:
+            # Preserve this occurrence through the next receive. Switch only
+            # after its real CLOSE, immediately before first forward compute.
+            self._d2h_pending_signature = signature
+            return
+        self._install_d2h_pattern(signature, initial_counter=0)
+
+    def _install_d2h_pattern(self, signature, *, initial_counter: int) -> None:
+        period, windows = non_interleaved_d2h_window_pattern(*signature[:3])
+        accepted = self.adaptor.record_runtime.define_d2h_window_pattern(
+            period=period, windows=windows, initial_counter=initial_counter,
+        )
+        if self._d2h_window_debug:
+            print(
+                "[DMI] d2h_window define "
+                f"iteration={self.global_batch_id} attempt={self.current_attempt_id} "
+                f"P={signature[0]} r={signature[1]} M={signature[2]} "
+                f"W={len(windows)} period={period} accepted={accepted} "
+                f"continuous_tail={signature[3]}",
+                flush=True,
+            )
+        if accepted:
+            self._d2h_window_signature = signature
+            self._d2h_restart_pattern = False
+        else:
+            self._d2h_window_definition_rejected = True
+
+    @property
+    def continuous_d2h_tail(self) -> bool:
+        return bool(self.d2h_windows_active and self._d2h_window_signature[3])
+
+    def first_forward_receive_boundary(self) -> None:
+        """Bootstrap once; a tail already open keeps its occurrence and grant."""
+        if not self.d2h_windows_active:
+            return
+        if not self.continuous_d2h_tail or not self._d2h_first_forward_open:
+            self.adaptor.record_runtime.advance_boundary()
+            self._d2h_first_forward_open = self.continuous_d2h_tail
+
+    def first_forward_compute_boundary(self) -> None:
+        if not self.d2h_windows_active:
+            return
+        self.adaptor.record_runtime.advance_boundary()
+        self._d2h_first_forward_open = False
+        if self._d2h_pending_signature is not None:
+            signature = self._d2h_pending_signature
+            self._d2h_pending_signature = None
+            self._install_d2h_pattern(signature, initial_counter=2)
+
+    def last_backward_send_boundary(self) -> None:
+        if not self.continuous_d2h_tail:
+            return
+        if self._d2h_first_forward_open:
+            raise RuntimeError("DMI first-forward window is already open")
+        self.adaptor.record_runtime.advance_boundary()
+        self._d2h_first_forward_open = True
+
+    def interrupt_d2h_tail(self) -> None:
+        """End an occurrence when leaving the repeating training schedule."""
+        if self._d2h_first_forward_open:
+            self.adaptor.record_runtime.advance_boundary()
+            self._d2h_first_forward_open = False
+            self._d2h_restart_pattern = True
+        self._d2h_pending_signature = None
+
 
     def configure_iteration_flush(
         self,
@@ -171,29 +293,48 @@ class MegatronScheduleRuntime:
             raise RuntimeError("DMI checkpoint requires no active full-iteration capture")
         if self._full_iteration_metadata_preloaded:
             raise RuntimeError("DMI checkpoint found preloaded full-iteration metadata")
-        if self.phase != "train" or not self._phase_open:
-            raise RuntimeError("the first DMI exact-resume path checkpoints train phase only")
+        if not self._phase_open:
+            raise RuntimeError("DMI exact-resume checkpoint requires an open phase")
+        finished = self._last_finished_training_id
+        if self.phase == "train":
+            # Either the segment ran the checkpointed iteration, or it was just
+            # re-entered after evaluation and has not begun the next one.
+            segment_ok = (self._iteration_begun_in_phase or finished is None
+                          or self._phase_global_start == finished + 1)
+        else:
+            segment_ok = self._phase_training_iteration_id == checkpoint_iteration
+        if not segment_ok:
+            raise RuntimeError(
+                f"DMI cannot checkpoint iteration {checkpoint_iteration} in the open "
+                f"{self.phase} phase"
+            )
         accepted = sum(status == 1 for status in self._attempt_statuses.values())
         aborted = sum(status == -1 for status in self._attempt_statuses.values())
-        normal_boundary = self.global_batch_id == checkpoint_iteration and accepted == 1
-        rerun_boundary = self.global_batch_id == checkpoint_iteration + 1 and aborted == 1
+        normal_boundary = finished == checkpoint_iteration and accepted == 1
+        rerun_boundary = finished == checkpoint_iteration + 1 and aborted == 1
         if not normal_boundary and not rerun_boundary:
             raise RuntimeError(
                 "DMI capture iteration disagrees with the checkpoint boundary: "
-                f"capture={self.global_batch_id}, checkpoint={checkpoint_iteration}, "
+                f"capture={finished}, checkpoint={checkpoint_iteration}, "
                 f"accepted={accepted}, aborted={aborted}"
             )
+        next_batch = dict(self._next_phase_global_batch_id)
+        next_eval = dict(self._next_eval_index)
+        if self.phase in next_batch:  # An open evaluation pass counts as completed.
+            next_batch[self.phase] = int(self.global_batch_id)
+            next_eval[self.phase] = int(self._phase_eval_index) + 1
         return {
             "schema_version": _SCHEDULE_RESUME_STATE_VERSION,
             "next_training_global_batch_id": checkpoint_iteration + 1,
-            "next_validation_global_batch_id": int(
-                self._next_phase_global_batch_id["valid"]
-            ),
-            "next_test_global_batch_id": int(
-                self._next_phase_global_batch_id["test"]
-            ),
-            "next_validation_eval_index": int(self._next_eval_index["valid"]),
-            "next_test_eval_index": int(self._next_eval_index["test"]),
+            "next_validation_global_batch_id": int(next_batch["valid"]),
+            "next_test_global_batch_id": int(next_batch["test"]),
+            "next_validation_eval_index": int(next_eval["valid"]),
+            "next_test_eval_index": int(next_eval["test"]),
+            # Training iteration of the last pass per phase (0: none), so a pass
+            # after a resume at that iteration is numbered after it.
+            **{field: (0 if self._last_eval_pass[phase] is None
+                       else int(self._last_eval_pass[phase][0]))
+               for phase, field in _LAST_EVAL_ITERATION_FIELDS.items()},
         }
 
     def load_exact_resume_state_dict(
@@ -210,16 +351,19 @@ class MegatronScheduleRuntime:
             "next_validation_eval_index",
             "next_test_eval_index",
         }
+        version = int(state["schema_version"]) if "schema_version" in state else None
+        if version is not None and version not in (1, _SCHEDULE_RESUME_STATE_VERSION):
+            raise ValueError(
+                "unsupported DMI capture-state version: "
+                f"{state['schema_version']!r}"
+            )
+        if version == _SCHEDULE_RESUME_STATE_VERSION:
+            expected |= set(_LAST_EVAL_ITERATION_FIELDS.values())
         if set(state) != expected:
             missing = sorted(expected - set(state))
             extra = sorted(set(state) - expected)
             raise ValueError(
                 f"DMI capture-state fields mismatch: missing={missing}, extra={extra}"
-            )
-        if int(state["schema_version"]) != _SCHEDULE_RESUME_STATE_VERSION:
-            raise ValueError(
-                "unsupported DMI capture-state version: "
-                f"{state['schema_version']!r}"
             )
         checkpoint_iteration = int(checkpoint_iteration)
         next_training = int(state["next_training_global_batch_id"])
@@ -240,6 +384,19 @@ class MegatronScheduleRuntime:
             raise ValueError("DMI phase-local global batch IDs must be positive")
         if any(value < 0 for value in eval_indices.values()):
             raise ValueError("DMI evaluation indices must be nonnegative")
+        # Version 1 could not be saved at an evaluation iteration: no pass at
+        # the checkpoint iteration.
+        last_eval_pass: dict[str, tuple[int, int] | None] = {"valid": None, "test": None}
+        if version == _SCHEDULE_RESUME_STATE_VERSION:
+            for phase, field in _LAST_EVAL_ITERATION_FIELDS.items():
+                iteration = int(state[field])
+                if not 0 <= iteration <= checkpoint_iteration:
+                    raise ValueError(
+                        f"DMI {field} must be in [0, {checkpoint_iteration}]: {iteration}")
+                if iteration:
+                    if eval_indices[phase] < 1:
+                        raise ValueError(f"DMI {field} names a pass, but no pass was counted")
+                    last_eval_pass[phase] = (iteration, eval_indices[phase] - 1)
         self.global_batch_id = checkpoint_iteration
         self.phase = "train"
         self._phase_open = False
@@ -247,7 +404,10 @@ class MegatronScheduleRuntime:
         self._phase_eval_index = 0
         self._next_phase_global_batch_id = phase_ids
         self._next_eval_index = eval_indices
+        self._last_eval_pass = last_eval_pass
         self._logical_training_iteration_id = None
+        self._last_finished_training_id = checkpoint_iteration
+        self._iteration_begun_in_phase = False
         self._active_attempt_id = None
         self._next_attempt_id = 0
         self._attempt_statuses.clear()
@@ -287,6 +447,7 @@ class MegatronScheduleRuntime:
         if global_batch_id < 1:
             raise ValueError("DMI training global_batch_id must be positive")
         self._logical_training_iteration_id = global_batch_id
+        self._iteration_begun_in_phase = True
         self.global_batch_id = global_batch_id
         self._active_attempt_id = None
         self._next_attempt_id = 0
@@ -303,6 +464,8 @@ class MegatronScheduleRuntime:
                 f"DMI attempt ID must be {self._next_attempt_id}, got {attempt_id}"
             )
         self._active_attempt_id = attempt_id
+        if self.record_format is not None:
+            self.record_format.count_records = True
         if self.adaptor is not None:
             self.adaptor.begin_attempt(
                 phase="train",
@@ -310,7 +473,7 @@ class MegatronScheduleRuntime:
                 attempt_id=attempt_id,
             )
 
-    def finish_attempt(self, status: int) -> None:
+    def finish_attempt(self, status: int, *, weights_updated: bool = False) -> None:
         attempt_id = self._active_attempt_id
         if attempt_id is None:
             raise RuntimeError("DMI training attempt is not active")
@@ -322,6 +485,7 @@ class MegatronScheduleRuntime:
         if status == 1 and 1 in self._attempt_statuses.values():
             raise RuntimeError("DMI logical iteration has more than one accepted attempt")
         self._emit_attempt_status(attempt_id=attempt_id, status=status)
+        self._submit_iteration_metadata(attempt_id, status, weights_updated)
         if self.adaptor is not None:
             self.adaptor.end_attempt(attempt_id=attempt_id)
         self._attempt_statuses[attempt_id] = status
@@ -372,6 +536,7 @@ class MegatronScheduleRuntime:
             )
         completed_iteration = int(self._logical_training_iteration_id)
         self._logical_training_iteration_id = None
+        self._last_finished_training_id = completed_iteration
         interval = int(self._flush_every_n_train_iters)
         if accepted == 1 and interval > 0 and completed_iteration % interval == 0:
             flush_callback = self._iteration_flush_callback
@@ -386,7 +551,8 @@ class MegatronScheduleRuntime:
                 logger(completed_iteration, time.monotonic() - start)
 
     def begin_iteration(self, active_num_microbatches: int, *, forward_only: bool = False) -> None:
-        del forward_only
+        if forward_only:
+            self.interrupt_d2h_tail()
         if (
             self.phase == "train"
             and self._phase_open
@@ -401,7 +567,13 @@ class MegatronScheduleRuntime:
             and self._active_attempt_id is None
         ):
             raise RuntimeError("DMI training schedule execution requires an active attempt")
+        if self.record_format is not None and not self._full_iteration_capture_active:
+            self.record_format.count_records = True
         self._configure_active_metadata_fields()
+        allowed = getattr(self.adaptor, "eager_direct_packed_allowed", None)
+        self.propagator.context.direct_packed_iteration = bool(
+            allowed is not None and not self._full_iteration_capture_active and allowed(self.phase)
+        )
         metadata_preloaded = self._full_iteration_metadata_preloaded
         if metadata_preloaded:
             self.propagator.context.begin_iteration(active_num_microbatches, clear_buffers=False)
@@ -421,7 +593,6 @@ class MegatronScheduleRuntime:
         training_iteration_id_start: int,
         training_iteration_id_end: int | None = None,
         global_batch_id_start: int = 1,
-        eval_index: int = 0,
     ) -> None:
         phase = str(phase)
         if phase not in {"train", "valid", "test"}:
@@ -430,26 +601,53 @@ class MegatronScheduleRuntime:
         if training_iteration_id_end is not None and int(training_iteration_id_end) < training_start:
             raise ValueError("DMI phase ids must be 1-based and monotonic")
         global_start = int(global_batch_id_start)
-        eval_index = int(eval_index)
-        if training_start < 1 or global_start < 1 or eval_index < 0:
+        if training_start < 1 or global_start < 1:
             raise ValueError("DMI phase ids must be 1-based and monotonic")
+        # A second evaluation pass after the same training iteration (the final
+        # validation after the last in-loop one) is numbered as its own pass.
+        last_pass = self._last_eval_pass.get(phase)
+        eval_index = (last_pass[1] + 1
+                      if last_pass is not None and last_pass[0] == training_start else 0)
 
         if self._phase_open:
             if self.phase == phase and self._phase_eval_index == eval_index:
                 return
             self.seal_current_phase()
 
+        if self._d2h_windows_enabled and (self.phase == "train") != (phase == "train"):
+            self.interrupt_d2h_tail()
+            if not self._d2h_window_debug:
+                self.adaptor.record_runtime.set_d2h_window_suspended(phase != "train")
+            else:
+                started = time.perf_counter()
+                self.adaptor.record_runtime.set_d2h_window_suspended(phase != "train")
+                print(f"[DMI] d2h phase switch rank={self.producer_rank} "
+                      f"{self.phase}->{phase} fallback_entry_threshold={self._d2h_window_fallback_entry_threshold} "
+                      f"elapsed_s={time.perf_counter() - started:.6f}", flush=True)
         self.phase = phase
         self._dataset_id_override = None
         self.global_batch_id = global_start
         self._phase_training_iteration_id = training_start
         self._phase_eval_index = eval_index
+        self._iteration_begun_in_phase = False
+        if phase in self._last_eval_pass:
+            self._last_eval_pass[phase] = (training_start, eval_index)
+        self._phase_expected_count = 0
+        self._phase_global_start = global_start
+        self._phase_global_end = global_start
+        self._submit_phase_metadata("entry")
         self._submit_eval_boundary("entry")
         self._phase_open = True
 
     def seal_current_phase(self) -> None:
         if not self._phase_open:
             return
+        if self.record_format is not None and (self.active or self._active_attempt_id is not None):
+            raise RuntimeError("Cannot seal a phase with active capture or an unfinished attempt")
+        self.interrupt_d2h_tail()
+        # A train segment that ran no iteration has no last iteration to report.
+        if self.phase != "train" or self._phase_global_end > self._phase_global_start:
+            self._submit_phase_metadata("exit")
         self._submit_eval_boundary("exit")
         if self.phase in self._next_phase_global_batch_id:
             self._next_phase_global_batch_id[self.phase] = int(self.global_batch_id)
@@ -463,7 +661,14 @@ class MegatronScheduleRuntime:
     ) -> None:
         if self._full_iteration_capture_active:
             raise RuntimeError("Megatron DMI full-iteration capture is already active")
+        # Bootstrap is outside torch.cuda.graph, never repeated by replay.
+        if self.continuous_d2h_tail:
+            self.first_forward_receive_boundary()
+        self._d2h_capture_entry_first_forward_open = self._d2h_first_forward_open
         self._full_iteration_capture_active = True
+        if self.record_format is not None:
+            self._count_records_before_capture = self.record_format.count_records
+            self.record_format.count_records = False
         self._full_iteration_capture_valid_counts = valid_counts_by_microbatch
         if valid_counts_by_microbatch is not None or dataset_ids_by_microbatch is not None:
             self.load_full_iteration_metadata(
@@ -475,9 +680,14 @@ class MegatronScheduleRuntime:
         if not self._full_iteration_capture_active:
             return
         self._full_iteration_capture_active = False
+        if self.record_format is not None:
+            self.record_format.count_records = self._count_records_before_capture
         self._full_iteration_capture_valid_counts = None
 
     def abort_full_iteration_capture(self) -> None:
+        if self._full_iteration_capture_active:
+            # Capture recorded, but did not execute, its boundary kernels.
+            self._d2h_first_forward_open = self._d2h_capture_entry_first_forward_open
         self.finish_full_iteration_capture()
 
     def full_iteration_contexts(
@@ -498,7 +708,7 @@ class MegatronScheduleRuntime:
                 MegatronTrainingContext(
                     global_batch_id=int(self.global_batch_id),
                     microbatch_id=int(item.event.microbatch_id),
-                    valid_counts=tuple(int(x) for x in valid_counts),
+                    valid_counts=valid_counts,
                     dataset_ids=self._dataset_ids_for_microbatch(microbatch_id),
                     attempt_id=self.current_attempt_id,
                     direction=str(item.event.direction),
@@ -508,6 +718,7 @@ class MegatronScheduleRuntime:
                     shard_rank=int(item.event.shard_rank),
                     token_start=int(item.event.token_start),
                     model_id=item.event.model_id,
+                    _packing=self.propagator.context.prepared_packing(microbatch_id),
                 )
             )
         return contexts
@@ -604,6 +815,8 @@ class MegatronScheduleRuntime:
 
     def _clear_transient_schedule_state(self) -> None:
         if self.adaptor is not None:
+            if hasattr(self.adaptor, "set_direct_packed_microbatch"):
+                self.adaptor.set_direct_packed_microbatch(None)
             self.adaptor.clear_current_event()
         self.current_event = None
         self.active = False
@@ -612,6 +825,8 @@ class MegatronScheduleRuntime:
         self._last_phase = None
 
     def _commit_phase_batch(self) -> None:
+        if self.phase != "train":
+            self._submit_iteration_metadata(0, 1, False)
         self.global_batch_id += 1
         self.execution_order_id += 1
 
@@ -693,13 +908,24 @@ class MegatronScheduleRuntime:
         if not self.active or self.current_event is None:
             return
         event = self.current_event
-        self.propagator.enter_scope(event.direction, event.scope_id, event.microbatch_id)
+        adaptor = self.adaptor
+        allowed = getattr(adaptor, "eager_direct_packed_allowed", None)
+        direct = bool(allowed is not None and allowed(self.phase))
+        context = self.propagator.context
+        context.skip_packed_current_copies = direct
+        try:
+            self.propagator.enter_scope(event.direction, event.scope_id, event.microbatch_id)
+        finally:
+            context.skip_packed_current_copies = False
+        if allowed is not None:
+            adaptor.set_direct_packed_microbatch(event.microbatch_id if direct else None)
         self._set_adaptor_event_if_needed(event)
 
     def end_iteration(self) -> None:
         if not self.active:
             return
         self.propagator.end_iteration()
+        self.propagator.context.direct_packed_iteration = False
         self._clear_transient_schedule_state()
         if not self._full_iteration_capture_active and (
             self.phase != "train" or self._logical_training_iteration_id is None
@@ -751,13 +977,9 @@ class MegatronScheduleRuntime:
                         "DMI full-iteration capture missing valid-count slot for "
                         f"microbatch {microbatch_id}"
                     )
-                raw_valid_counts = self._full_iteration_capture_valid_counts[microbatch_id]
-                if raw_valid_counts is None:
-                    raise RuntimeError(
-                        "DMI full-iteration capture missing valid counts for "
-                        f"microbatch {microbatch_id}"
-                    )
-                valid_counts = tuple(int(x) for x in raw_valid_counts)
+                # Ranks other than the metadata source have no local counts; they
+                # read the counts propagated before capture, as replay does.
+                valid_counts = self._valid_counts_for_microbatch(microbatch_id)
             adaptor.set_current_event(
                 MegatronTrainingContext(
                     global_batch_id=int(self.global_batch_id),
@@ -771,9 +993,11 @@ class MegatronScheduleRuntime:
                     dp_rank=int(self.dp_rank),
                     shard_rank=int(self.shard_rank),
                     token_start=int(self.token_start),
+                    _packing=self.propagator.context.prepared_packing(event.microbatch_id),
                 )
             )
             return
+        packing = self.propagator.context.prepared_packing(event.microbatch_id)
         ctx = MegatronTrainingContext(
             global_batch_id=int(self.global_batch_id),
             microbatch_id=int(event.microbatch_id),
@@ -785,8 +1009,46 @@ class MegatronScheduleRuntime:
             dp_rank=int(self.dp_rank),
             shard_rank=int(self.shard_rank),
             token_start=int(self.token_start),
+            _packing=packing,
         )
         adaptor.set_current_event(ctx)
+
+    def _submit_iteration_metadata(self, attempt_id: int, status: int, weights_updated: bool) -> None:
+        if self.record_format is None:
+            return
+        count = self.record_format.take_expected_count(self.phase, self.global_batch_id, attempt_id)
+        self.record_format.count_records = False
+        self._phase_expected_count += count
+        self._phase_global_end = max(self._phase_global_end, self.global_batch_id + 1)
+        if self.host_engine is None:
+            return
+        if self.adaptor is None:
+            raise RuntimeError("Iteration metadata requires an adaptor")
+        training_id = self.global_batch_id if self.phase == "train" else self._phase_training_iteration_id
+        self.host_engine.submit_record(
+            "iteration_metadata",
+            (str(self.adaptor.model_id), self.phase, int(self.global_batch_id), int(training_id),
+             int(self._phase_eval_index), int(self.producer_rank), int(attempt_id), int(status),
+             int(weights_updated), int(count)),
+            ("string", "string", "int64", "int64", "int32", "int32", "int32", "int32", "int32", "int64"),
+            nbytes=56,
+        )
+
+    def _submit_phase_metadata(self, boundary_type: str) -> None:
+        if self.host_engine is None or self.record_format is None:
+            return
+        training_iteration = self._phase_training_iteration_id
+        if self.phase == "train" and boundary_type == "exit":
+            # The last training iteration completed in the segment.
+            training_iteration = self._phase_global_end - 1
+        self.host_engine.submit_record(
+            "phase_metadata",
+            (str(self.adaptor.model_id), self.phase, int(training_iteration),
+             int(self._phase_eval_index), int(self.producer_rank), boundary_type,
+             int(self._phase_global_start), int(self._phase_global_end), int(self._phase_expected_count)),
+            ("string", "string", "int64", "int32", "int32", "string", "int64", "int64", "int64"),
+            nbytes=48,
+        )
 
     def _submit_eval_boundary(self, boundary_type: str) -> None:
         if self.phase == "train":
@@ -1035,6 +1297,9 @@ def build_megatron_schedule_runtime(
     expert_model_parallel_size: int = 1,
     rank_order: str = "tp-cp-ep-dp-pp",
     field_specs: tuple[DMIMetadataFieldSpec, ...] | list[DMIMetadataFieldSpec] | None = None,
+    dims: Mapping[str | DimSpec, int] | None = None,
+    megatron_distributed_info: MegatronDistributedInfo | None = None,
+    tp_sequence_sharded_enabled: bool = False,
     host_engine: Any | None = None,
 ) -> MegatronScheduleRuntime:
     """Build a Megatron schedule runtime from Megatron parallel-state APIs."""
@@ -1052,6 +1317,9 @@ def build_megatron_schedule_runtime(
         max_batch_size=max_batch_size,
         num_scopes=num_scopes,
         field_specs=field_specs,
+        dims=dims,
+        megatron_distributed_info=megatron_distributed_info,
+        tp_sequence_sharded_enabled=tp_sequence_sharded_enabled,
         device=device,
     )
 
@@ -1113,6 +1381,70 @@ def dmi_is_enabled() -> bool:
     return _active_runtime is not None
 
 
+def non_interleaved_d2h_window_pattern(
+    pp_size: int, pp_rank: int, num_microbatches: int,
+) -> tuple[int, tuple[tuple[int, int], ...]]:
+    """Return the period and offsets for one rank's non-interleaved 1F1B."""
+    if pp_size <= 1 or not 0 <= pp_rank < pp_size or num_microbatches < 1:
+        raise ValueError("D2H windows require PP>1, a valid PP rank, and M>=1")
+    count = num_microbatches if pp_rank in (0, pp_size - 1) else 2 * num_microbatches
+    return 2 * count, tuple((2 * i + 1, 2 * i + 2) for i in range(count))
+
+
+def dmi_prepare_d2h_windows(forward_backward_func: Any, num_microbatches: int,
+                           *, continuous_tail: bool = True) -> None:
+    """Prepare only for Megatron's selected non-interleaved training schedule."""
+    runtime = _active_runtime
+    if runtime is None or not runtime._d2h_windows_enabled:
+        return
+    from megatron.core import parallel_state
+    from megatron.core.pipeline_parallel.schedules import (
+        forward_backward_pipelining_without_interleaving,
+    )
+
+    # FullCudaGraphWrapper retains the original schedule in this attribute.
+    forward_backward_func = getattr(forward_backward_func, "forward_backward_func",
+                                    forward_backward_func)
+
+    if forward_backward_func is not forward_backward_pipelining_without_interleaving:
+        return
+    runtime.prepare_d2h_windows(
+        parallel_state.get_pipeline_model_parallel_world_size(),
+        parallel_state.get_pipeline_model_parallel_rank(),
+        num_microbatches,
+        continuous_tail=continuous_tail,
+    )
+
+
+def dmi_d2h_windows_active() -> bool:
+    return _active_runtime is not None and _active_runtime.d2h_windows_active
+
+
+def dmi_advance_d2h_boundary() -> None:
+    if dmi_d2h_windows_active():
+        _active_runtime.adaptor.record_runtime.advance_boundary()
+
+
+def dmi_first_forward_receive_boundary() -> None:
+    if _active_runtime is not None:
+        _active_runtime.first_forward_receive_boundary()
+
+
+def dmi_first_forward_compute_boundary() -> None:
+    if _active_runtime is not None:
+        _active_runtime.first_forward_compute_boundary()
+
+
+def dmi_last_backward_send_boundary() -> None:
+    if _active_runtime is not None:
+        _active_runtime.last_backward_send_boundary()
+
+
+def dmi_interrupt_d2h_tail() -> None:
+    if _active_runtime is not None:
+        _active_runtime.interrupt_d2h_tail()
+
+
 def dmi_guard_schedule_supported(config: Any, forward_only: bool) -> None:
     if not dmi_is_enabled():
         return
@@ -1145,9 +1477,9 @@ def dmi_begin_attempt(attempt_id: int) -> None:
         _active_runtime.begin_attempt(attempt_id)
 
 
-def dmi_finish_attempt(status: int) -> None:
+def dmi_finish_attempt(status: int, *, weights_updated: bool = False) -> None:
     if _active_runtime is not None:
-        _active_runtime.finish_attempt(status)
+        _active_runtime.finish_attempt(status, weights_updated=weights_updated)
 
 
 def dmi_enter_phase(
@@ -1156,7 +1488,6 @@ def dmi_enter_phase(
     training_iteration_id_start: int,
     training_iteration_id_end: int | None = None,
     global_batch_id_start: int = 1,
-    eval_index: int = 0,
 ) -> None:
     if _active_runtime is not None:
         _active_runtime.enter_phase(
@@ -1164,7 +1495,6 @@ def dmi_enter_phase(
             training_iteration_id_start=training_iteration_id_start,
             training_iteration_id_end=training_iteration_id_end,
             global_batch_id_start=global_batch_id_start,
-            eval_index=eval_index,
         )
 
 
@@ -1399,8 +1729,12 @@ def dmi_prepare_full_iteration_replay(
         valid_counts_by_microbatch,
         dataset_ids_by_microbatch=dataset_ids_by_microbatch,
     )
+    if _active_runtime.record_format is not None:
+        _active_runtime.record_format.count_records = True
     contexts = _active_runtime.full_iteration_contexts(plan, valid_counts_by_microbatch)
     decision = _active_runtime.adaptor.prepare_full_iteration_replay(plan, contexts)
+    if _active_runtime.continuous_d2h_tail:
+        _active_runtime.first_forward_receive_boundary()
     return decision is StepReservation.OVERSIZED
 
 
@@ -1413,6 +1747,21 @@ def dmi_current_phase(default: str = "validation") -> str:
     if _active_runtime is None:
         return str(default)
     return str(_active_runtime.phase)
+
+
+def dmi_local_graph_evaluation_eager(*, warn: bool = False) -> bool:
+    """Bypass shared local runners, not phase-specific full-iteration graphs."""
+    runtime = _active_runtime
+    if (runtime is None or not runtime.phase_hook_selections_differ
+            or runtime.phase not in {"valid", "test"}):
+        return False
+    if warn and not runtime._eager_phase_warning_printed:
+        runtime._eager_phase_warning_printed = True
+        if runtime.producer_rank == 0:
+            print("DMI: phase-specific hook selections differ; validation and test "
+                  "will run eagerly instead of reusing local training CUDA graphs. "
+                  "Training CUDA graphs remain enabled.", file=sys.stderr, flush=True)
+    return True
 
 
 @contextmanager
@@ -1447,6 +1796,7 @@ __all__ = [
     "dmi_finish_attempt",
     "dmi_finish_logical_iteration",
     "dmi_current_phase",
+    "dmi_local_graph_evaluation_eager",
     "dmi_force_eager_unit",
     "dmi_finish_full_iteration_replay",
     "dmi_guard_schedule_supported",

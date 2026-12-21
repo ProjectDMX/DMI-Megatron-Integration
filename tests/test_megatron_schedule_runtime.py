@@ -32,6 +32,8 @@ from dmi_megatron_integration.schedule_runtime import (
     dmi_take_local_backward_token,
     set_active_megatron_schedule_runtime,
     _rank_groups_for_token,
+    dmi_advance_d2h_boundary,
+    non_interleaved_d2h_window_pattern,
 )
 from dmi_megatron_integration.adapter import (
     MegatronEventCoordinates,
@@ -73,6 +75,62 @@ class FakePropagator:
         self.calls.append(("end",))
 
 
+@pytest.mark.parametrize("p,r,m", [(1, 0, 1), (2, -1, 2), (2, 2, 2), (2, 0, 0)])
+def test_d2h_pattern_rejects_invalid_coordinates(p, r, m):
+    with pytest.raises(ValueError):
+        non_interleaved_d2h_window_pattern(p, r, m)
+
+
+def test_d2h_pattern_preparation_reuses_redefines_and_latches_fallback(capsys):
+    calls = []
+    answers = iter([True, True, False])
+
+    def define(**kwargs):
+        calls.append(kwargs)
+        return next(answers)
+
+    runtime = MegatronScheduleRuntime(FakePropagator())
+    runtime.adaptor = SimpleNamespace(record_runtime=SimpleNamespace(
+        define_d2h_window_pattern=define,
+        advance_boundary=lambda: calls.append("boundary"),
+    ))
+    runtime.configure_d2h_windows(enabled=True, debug=True)
+    runtime.global_batch_id = 7
+    runtime._active_attempt_id = 2
+    set_active_megatron_schedule_runtime(runtime)
+    try:
+        dmi_advance_d2h_boundary()  # No definition yet.
+        runtime.prepare_d2h_windows(4, 1, 2)
+        runtime.prepare_d2h_windows(4, 1, 2)  # Same M, including a retry.
+        runtime.prepare_d2h_windows(4, 1, 3)  # Need not wait for old GPU version.
+        runtime.prepare_d2h_windows(4, 1, 4)  # Core reports terminal fallback.
+        runtime.prepare_d2h_windows(4, 1, 5)  # Latch prevents further definitions.
+        assert [call["period"] for call in calls] == [8, 12, 16]
+        assert all(call["initial_counter"] == 0 for call in calls)
+        dmi_advance_d2h_boundary()  # Existing markers remain harmless after fallback.
+        assert calls[-1] == "boundary"
+        lines = capsys.readouterr().out.splitlines()
+        assert len(lines) == 3
+        assert "iteration=7 attempt=2 P=4 r=1 M=2 W=4 period=8 accepted=True" in lines[0]
+        assert "accepted=False" in lines[2]
+    finally:
+        set_active_megatron_schedule_runtime(None)
+
+
+def test_d2h_preparation_is_silent_by_default(capsys):
+    calls = []
+    runtime = MegatronScheduleRuntime(FakePropagator())
+    runtime.adaptor = SimpleNamespace(record_runtime=SimpleNamespace(
+        define_d2h_window_pattern=lambda **kw: calls.append(kw) or True,
+    ))
+    runtime.prepare_d2h_windows(2, 0, 2)
+    assert calls == []
+    runtime.configure_d2h_windows(enabled=True)
+    runtime.prepare_d2h_windows(2, 0, 2)
+    assert len(calls) == 1
+    assert capsys.readouterr().out == ""
+
+
 class FakeContext:
     def __init__(self, counts):
         self.counts = counts
@@ -90,6 +148,9 @@ class FakeContext:
     def source_cpu(self, name, microbatch_id):
         assert name == "valid_count"
         return tuple(self.counts[microbatch_id])
+
+    def prepared_packing(self, microbatch_id):
+        return None
 
 
 class FakePropagatorWithContext(FakePropagator):
@@ -793,6 +854,52 @@ def test_full_iteration_replay_uses_current_counts_and_advances_global_batch():
     assert torch.equal(context.source("valid_count", 1), torch.tensor([4, 3]))
 
 
+class FakeTPBroadcastDist(FakeBroadcastDist):
+    """TP CPU metadata uses blocking broadcasts; receivers get the next payload."""
+
+    def broadcast(self, tensor, src, group=None, async_op=False):
+        self.broadcast_calls.append((tensor, src, group, async_op))
+        if self.payloads:
+            tensor.copy_(self.payloads.pop(0))
+        return FakeWork()
+
+
+def test_full_iteration_capture_uses_counts_received_on_non_source_tp_rank():
+    context = DMIMetadataContext(
+        max_num_microbatches=1,
+        max_batch_size=2,
+        num_scopes=1,
+        device="cpu",
+    )
+    dist = FakeTPBroadcastDist(payloads=([6, 5],))
+    propagator = PerDPCPUMetadataPropagator(
+        context,
+        rank=1,
+        pp_source_rank=0,
+        tp_source_rank=0,
+        pp_cpu_ranks=[0],
+        tp_cpu_ranks=[0, 1],
+        pp_cpu_group=None,
+        tp_cpu_group="tp_cpu",
+        dist_module=dist,
+    )
+    runtime = MegatronScheduleRuntime(propagator)
+    runtime.adaptor = FakeAdaptor()
+    runtime.adaptor.hook_runtime.capture_event_context = True
+
+    # Only the TP source rank reads the batch; this rank has no local counts.
+    runtime.begin_full_iteration_capture([None])
+    runtime.begin_iteration(1)
+    runtime.set_event("fwd", 0, 0)
+    runtime.record_current_microbatch_metadata(None, None, None)
+    runtime.enter_current_scope()
+
+    assert [call[1:3] for call in dist.broadcast_calls] == [(0, "tp_cpu")]
+    assert runtime.adaptor.current_context.valid_counts == (6, 5)
+    runtime.end_iteration()
+    runtime.finish_full_iteration_capture()
+
+
 def test_full_iteration_replay_receives_counts_on_non_source_pp_rank():
     context = DMIMetadataContext(
         max_num_microbatches=2,
@@ -1046,3 +1153,114 @@ def test_build_megatron_schedule_runtime_uses_dmi_cpu_metadata_groups(
         ((0, 1), "gloo", "DMI_TP_METADATA_GLOO_0_0"),
         ((2, 3), "gloo", "DMI_TP_METADATA_GLOO_0_1"),
     ]
+
+
+@pytest.mark.parametrize("before_pattern", [False, True])
+def test_eval_suspends_windows_and_restores_training(before_pattern):
+    calls = []
+    runtime = MegatronScheduleRuntime(FakePropagator())
+    runtime.adaptor = SimpleNamespace(record_runtime=SimpleNamespace(
+        define_d2h_window_pattern=lambda **kw: calls.append(("pattern", kw)) or True,
+        advance_boundary=lambda: calls.append("boundary"),
+        set_d2h_window_suspended=lambda value: calls.append(("suspend", value)),
+    ))
+    runtime.configure_d2h_windows(enabled=True)
+    if not before_pattern:
+        runtime.prepare_d2h_windows(2, 0, 4)
+    signature = runtime._d2h_window_signature
+    runtime.enter_phase("valid", training_iteration_id_start=1)
+    assert calls[-1] == ("suspend", True)
+    assert not runtime.d2h_windows_active
+    runtime.prepare_d2h_windows(2, 0, 1)
+    assert runtime._d2h_window_signature == signature
+    runtime.enter_phase("test", training_iteration_id_start=1)
+    assert calls[-1] == ("suspend", True)  # No second switch/flush.
+    runtime.enter_phase("train", training_iteration_id_start=2)
+    assert calls[-1] == ("suspend", False)
+    assert runtime._d2h_window_signature == signature
+    assert runtime.d2h_windows_active is (not before_pattern)
+    runtime.prepare_d2h_windows(2, 0, 4)
+    assert len([c for c in calls if isinstance(c, tuple) and c[0] == "pattern"]) == 1
+
+
+@pytest.mark.parametrize("interruption", ["evaluation", "checkpoint"])
+def test_pp_rank_with_open_tail_redefines_same_pattern_at_counter_zero(interruption):
+    patterns = []
+    runtime = MegatronScheduleRuntime(FakePropagator())
+    runtime.adaptor = SimpleNamespace(record_runtime=SimpleNamespace(
+        define_d2h_window_pattern=lambda **kw: patterns.append(kw) or True,
+        advance_boundary=lambda: None,
+        set_d2h_window_suspended=lambda value: None,
+    ))
+    runtime.configure_d2h_windows(enabled=True)
+    runtime.prepare_d2h_windows(2, 1, 4)
+    runtime.first_forward_receive_boundary()
+    runtime.first_forward_compute_boundary()
+    runtime.last_backward_send_boundary()  # The continuous tail stays open.
+    if interruption == "evaluation":
+        runtime.enter_phase("valid", training_iteration_id_start=1)
+        runtime.enter_phase("train", training_iteration_id_start=2)
+    else:
+        runtime.interrupt_d2h_tail()
+    runtime.prepare_d2h_windows(2, 1, 4)
+    assert len(patterns) == 2
+    assert patterns[1] == patterns[0]
+    assert patterns[1]["initial_counter"] == 0
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_window_phase_switch_prints_only_with_debug(monkeypatch, capsys, debug):
+    import dmi_megatron_integration.schedule_runtime as module
+    clock_reads = []
+    real_perf_counter = module.time.perf_counter
+    monkeypatch.setattr(module.time, "perf_counter",
+                        lambda: clock_reads.append(1) or real_perf_counter())
+    runtime = MegatronScheduleRuntime(FakePropagator())
+    runtime.adaptor = SimpleNamespace(record_runtime=SimpleNamespace(
+        set_d2h_window_suspended=lambda value: None,
+    ))
+    runtime.configure_d2h_windows(enabled=True, debug=debug)
+    runtime.enter_phase("valid", training_iteration_id_start=1)
+    runtime.enter_phase("train", training_iteration_id_start=2)
+    printed = "d2h phase switch" in capsys.readouterr().out
+    assert printed is debug
+    assert bool(clock_reads) is debug
+
+
+def test_failed_window_resume_does_not_enter_training():
+    runtime = MegatronScheduleRuntime(FakePropagator())
+    runtime.phase = "valid"
+    def fail(_):
+        raise RuntimeError("unpublished evaluation payload")
+    runtime.adaptor = SimpleNamespace(record_runtime=SimpleNamespace(set_d2h_window_suspended=fail))
+    runtime.configure_d2h_windows(enabled=True)
+    with pytest.raises(RuntimeError, match="unpublished"):
+        runtime.enter_phase("train", training_iteration_id_start=2)
+    assert runtime.phase == "valid"
+
+
+def test_disabled_windows_do_not_switch_policy():
+    runtime = MegatronScheduleRuntime(FakePropagator())
+    runtime.enter_phase("valid", training_iteration_id_start=1)
+    runtime.enter_phase("test", training_iteration_id_start=1)
+    runtime.enter_phase("train", training_iteration_id_start=2)
+
+
+@pytest.mark.parametrize("refresh", [True, False])
+def test_backward_scope_entry_refreshes_forward_metadata_for_retained_recompute(refresh):
+    context = DMIMetadataContext(max_num_microbatches=2, max_batch_size=2, num_scopes=1,
+                                 device="cpu")
+    context.refresh_forward_on_backward = refresh
+    runtime = MegatronScheduleRuntime(LocalMetadataPropagator(context))
+    runtime.adaptor = FakeAdaptor()
+    runtime.begin_iteration(2)
+    for microbatch, counts in ((0, [6, 5]), (1, [4, 3])):
+        runtime.set_event("fwd", microbatch, 0)
+        runtime.record_current_microbatch_metadata(torch.tensor(counts), counts, None)
+        runtime.enter_current_scope()
+    assert context.current("valid_count", "fwd", 0).tolist() == [4, 3]
+    runtime.set_event("bwd", 0, 0)  # microbatch 0, scope 0
+    runtime.enter_current_scope()
+    assert context.current("valid_count", "bwd", 0).tolist() == [6, 5]
+    assert context.current("valid_count", "fwd", 0).tolist() == ([6, 5] if refresh else [4, 3])
+    runtime.end_iteration()

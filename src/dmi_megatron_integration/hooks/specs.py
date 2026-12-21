@@ -11,6 +11,7 @@ import torch
 
 from dmi.api.v1 import (
     HookSpecV1,
+    OutputSizingMode,
     OutputStorage,
     RecordType,
     TransportSpec,
@@ -27,6 +28,7 @@ class ShardPolicy(Enum):
     REPLICATED = "replicated"
     GLOBAL_RANK_SHARDED = "global_rank_sharded"
     TP_SHARDED = "tp_sharded"
+    TP_SEQUENCE_SHARDED = "tp_sequence_sharded"
     EP_SHARDED = "ep_sharded"
     DP_SHARDED = "dp_sharded"
     CP_SHARDED = "cp_sharded"
@@ -75,6 +77,25 @@ SymbolicDim = int | DimSpec | str
 
 
 @dataclass(frozen=True, slots=True)
+class MegatronDistributedInfo:
+    """Immutable process-local Megatron parallel coordinates for bound hooks."""
+
+    global_rank: int
+    world_size: int
+    tp_rank: int
+    tp_world_size: int
+    pp_rank: int
+    pp_world_size: int
+    dp_rank: int
+    dp_world_size: int
+    ep_rank: int
+    ep_world_size: int
+    cp_rank: int
+    cp_world_size: int
+    sequence_parallel_enabled: bool
+
+
+@dataclass(frozen=True, slots=True)
 class MegatronOutputSpec:
     """Megatron's symbolic description of one public physical output."""
 
@@ -85,19 +106,28 @@ class MegatronOutputSpec:
     transport_type: TransportType = TransportType.IDENTITY
     storage: OutputStorage = OutputStorage.TENSOR
     row_bytes: int | None = None
+    sizing_mode: OutputSizingMode = OutputSizingMode.KNOWN_BEFORE_EXECUTION
+    segment_ranges_from_preprocess: bool = False
+    eager_nbytes: Callable[[], int] | None = None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.sizing_mode, OutputSizingMode):
+            raise TypeError("sizing_mode must be an OutputSizingMode")
         object.__setattr__(self, "input_shape", tuple(self.input_shape))
         if self.output_shape is not None:
             object.__setattr__(self, "output_shape", tuple(self.output_shape))
         if self.transport_type is not TransportType.PREFIX_STRIP and self.row_bytes is not None:
             raise ValueError("row_bytes is valid only for PREFIX_STRIP")
+        if self.segment_ranges_from_preprocess and self.transport_type is not TransportType.SEGMENTED_PACK:
+            raise ValueError("Explicit segment ranges require SEGMENTED_PACK")
+        if self.eager_nbytes is not None and self.sizing_mode is not OutputSizingMode.RUNTIME_SIZED:
+            raise ValueError("eager_nbytes requires RUNTIME_SIZED output")
 
     @property
     def transport_metadata_fields(self) -> frozenset[MegatronMetadataField]:
         if self.transport_type is TransportType.SEQ_PREFIX_PACK:
             return frozenset({MegatronMetadataField.VALID_COUNT})
-        if self.transport_type is TransportType.SEGMENTED_PACK:
+        if self.transport_type is TransportType.SEGMENTED_PACK and not self.segment_ranges_from_preprocess:
             return frozenset({MegatronMetadataField.SEGMENT_METADATA})
         return frozenset()
 
@@ -234,6 +264,13 @@ class MegatronOutputSpec:
             output_shape=output_shape,
             row_bytes=row_bytes,
             feature_bytes=feature_bytes,
+            sizing_mode=self.sizing_mode,
+            reservation_upper_bytes=(
+                prod(output_shape) * self.element_size()
+                if (self.segment_ranges_from_preprocess
+                    and self.sizing_mode is OutputSizingMode.KNOWN_BEFORE_EXECUTION
+                    and output_shape and all(dim >= 0 for dim in output_shape)) else None
+            ),
         )
 
 
@@ -315,6 +352,7 @@ __all__ = [
     "HookPhase",
     "HookRuntimeMode",
     "MegatronMetadataField",
+    "MegatronDistributedInfo",
     "MegatronHookSpec",
     "MegatronOutputSpec",
     "ShardPolicy",

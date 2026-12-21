@@ -1,9 +1,11 @@
-"""Megatron schema-v2 queries layered on the public DMI ClickHouse reader."""
+"""Megatron schema-v2/v3 queries layered on the public DMI ClickHouse reader."""
 
 from __future__ import annotations
 
 import re
 from typing import Any, Literal, Sequence
+
+import torch
 
 from dmi.api.v1 import CHClickhouseDriverReadOnly
 
@@ -68,6 +70,16 @@ class MegatronTrainingReader(CHClickhouseDriverReadOnly):
         self._training_decode_strings = bool(decode_strings)
         self._validated_training_tables: set[tuple[str, str]] = set()
 
+    @classmethod
+    def torch_decode(cls, dtype_bytes, shape, payload_bytes):
+        # Empty PER_EXECUTION records are still published when sampling selects
+        # no rows on a destination. torch.frombuffer cannot decode an empty buffer.
+        if len(payload_bytes) == 0:
+            if not shape or any(dim < 0 for dim in shape) or 0 not in shape:
+                raise ValueError("Empty tensor payload requires a zero-size shape")
+            return torch.empty(tuple(shape), dtype=cls.bytes_to_torch_dtype(dtype_bytes))
+        return super().torch_decode(dtype_bytes, shape, payload_bytes)
+
     @staticmethod
     def _training_ident(value: str) -> str:
         if not _IDENTIFIER.fullmatch(value):
@@ -124,7 +136,8 @@ class MegatronTrainingReader(CHClickhouseDriverReadOnly):
             for row in rows
         )
         expected = _TRAINING_COORDINATE_TYPES + value_columns
-        if actual != expected:
+        expected_v3 = _TRAINING_COORDINATE_TYPES + (("producer_rank", "Int32"),) + value_columns
+        if actual not in (expected, expected_v3):
             raise RuntimeError(
                 f"Megatron training schema mismatch for {self.database}.{table}: "
                 f"expected version {TRAINING_SCHEMA_VERSION}"

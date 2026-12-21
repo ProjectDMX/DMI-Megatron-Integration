@@ -1,0 +1,28 @@
+# An example of 30 validation streams pooled into 15 topic groups.
+# Megatron assigns dataset_id by position in the validation blend; this example's order:
+#   0-7   C4, Dolma Books, Dolma CC, Dolma peS2o, Dolma Reddit (4), Dolma Stack, Dolma Wiki, ICE
+#   8-21  S2ORC: Art, Philosophy, Astrophysics, Condensed Matter, Computer Science, Economics,
+#         EESS, Mathematics, Nonlinear Sciences, no finer label, Physics, Quantitative Biology,
+#         Quantitative Finance, Statistics
+#   22-36 Pile: arXiv, DM Mathematics, Enron Emails, FreeLaw, GitHub, HackerNews, NIH ExPorter,
+#         OpenSubtitles, OpenWebText2, Pile-CC, PubMed Abstracts, PubMed Central,
+#         StackExchange, USPTO Backgrounds, Wikipedia
+#   37    WikiText-103
+# 0-3, 5-7 and 37 are not used by any group. For another setup, read the IDs from
+# <run-id>.validation_dataset_id_map.json (--dmi-validation-dataset-map-dir) and edit the lists.
+groups:
+  "S2ORC: Physical science & engineering": [10, 11, 14, 16, 18]  # Astrophysics, Condensed Matter, EESS, Nonlinear Sciences, Physics
+  "S2ORC: Mathematics & computing": [12, 15, 21]                  # Computer Science, Mathematics, Statistics
+  "S2ORC: Society, humanities & finance": [8, 9, 13, 20]          # Art, Philosophy, Economics, Quantitative Finance
+  "S2ORC: Biology": [19]                                          # Quantitative Biology
+  "S2ORC: Unresolved academic": [17]                              # no finer label
+  "Pile: Mathematics & code": [23, 26]                            # DM Mathematics, GitHub
+  "Pile: Biomedicine": [28, 32, 33]                               # NIH ExPorter, PubMed Abstracts, PubMed Central
+  "Pile: General web & reference": [30, 31, 36]                   # OpenWebText2, Pile-CC, Wikipedia
+  "Pile: Film & TV dialogue": [29]                                # OpenSubtitles
+  "Pile: Discussion & QA": [27, 34]                               # HackerNews, StackExchange
+  "Pile: Email correspondence": [24]                              # Enron Emails
+  "Pile: Law": [25]                                               # FreeLaw
+  "Pile: Technical patents": [35]                                 # USPTO Backgrounds
+  "Pile: Mixed academic": [22]                                    # arXiv
+  "Reddit": [4]                                                   # Dolma Reddit

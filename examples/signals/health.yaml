@@ -1,0 +1,126 @@
+# An example of training-health metrics computed while training runs.
+# Pass --dmi-signal-config health.yaml to training: it enables q-weights,
+# k-weights, router-topk-expert-ids, router-topk-weights, moe-inverse-map and
+# moe-packed-weighted-output in the train phase. Set the table names to the
+# run's capture table and its topology tables, and num_attention_heads to the model's.
+signals:
+  - name: qk_current
+    trigger: {event: on_demand}
+    inputs:
+      - from: {table: dmi_training_tensors}
+        where: &qk_weights
+          act_name: {in: [query_projection_weight, key_projection_weight]}
+        scope: {event: current}
+      - from: {table: dmi_training_tensors_capture_topology}
+    transform: builtin:merge_weight_shards
+    output:
+      - signal: current_qk_matrices
+        columns: &weight_columns
+          - {name: model_id, type: String}
+          - {name: phase, type: String}
+          - {name: global_batch_id, type: Int64}
+          - {name: attempt_id, type: Int32}
+          - {name: layer_no, type: Int32}
+          - {name: act_name, type: String}
+          - {name: value, type: Tensor}
+
+  - name: qk_previous
+    trigger: {event: on_demand}
+    inputs:
+      - from: {table: dmi_training_tensors}
+        where: *qk_weights
+        scope: {training_iteration: {previous: 1}}
+      - from: {table: dmi_training_tensors_capture_topology}
+    transform: builtin:merge_weight_shards
+    output:
+      - signal: previous_qk_matrices
+        columns: *weight_columns
+
+  - name: qk_update_spectrum
+    trigger: {event: iteration_end, phase: train}
+    inputs:
+      - from: {signal: current_qk_matrices}
+      - from: {signal: previous_qk_matrices}
+    transform: dmi_megatron_integration.signals.metrics:qk_update_spectrum
+    params: {num_attention_heads: 16}
+    output:
+      - table: qk_update_spectrum
+        columns:
+          - {name: model_id, type: String}
+          - {name: global_batch_id, type: Int64}
+          - {name: attempt_id, type: Int32}
+          - {name: layer_no, type: Int32}
+          - {name: entropy, type: Float64}
+          - {name: effective_rank, type: Float64}
+
+  - name: expert_outputs
+    trigger: {event: on_demand}
+    inputs:
+      - from: {table: dmi_training_tensors}
+        where:
+          act_name: {in: [router_topk_expert_ids, moe_inverse_map, moe_packed_weighted_output]}
+        scope: {event: current}
+      - from: {table: dmi_training_tensors_topology_manifest}
+    transform: builtin:reconstruct_expert_outputs
+    output:
+      - signal: source_expert_outputs
+        columns:
+          - {name: model_id, type: String}
+          - {name: phase, type: String}
+          - {name: global_batch_id, type: Int64}
+          - {name: attempt_id, type: Int32}
+          - {name: microbatch_id, type: Int32}
+          - {name: layer_no, type: Int32}
+          - {name: direction, type: String}
+          - {name: dp_rank, type: Int32}
+          - {name: dataset_id, type: Int32}
+          - {name: sample_index, type: Int32}
+          - {name: token_indices, type: Array(Int64)}
+          - {name: expert_ids, type: Tensor}
+          - {name: weighted_outputs, type: Tensor}
+
+  - name: routing_weights
+    trigger: {event: on_demand}
+    inputs:
+      - from: {table: dmi_training_tensors}
+        where: {act_name: router_topk_weights}
+        scope: {event: current}
+      - from: {table: dmi_training_tensors_capture_topology}
+    transform: builtin:merge_routing_shards
+    output:
+      - signal: aligned_routing_weights
+        columns:
+          - {name: model_id, type: String}
+          - {name: phase, type: String}
+          - {name: global_batch_id, type: Int64}
+          - {name: attempt_id, type: Int32}
+          - {name: microbatch_id, type: Int32}
+          - {name: layer_no, type: Int32}
+          - {name: direction, type: String}
+          - {name: dp_rank, type: Int32}
+          - {name: dataset_id, type: Int32}
+          - {name: sample_index, type: Int32}
+          - {name: invocation_id, type: Int64}
+          - {name: act_name, type: String}
+          - {name: token_start, type: Int64}
+          - {name: token_end, type: Int64}
+          - {name: value, type: Tensor}
+
+  - name: expert_output_cka
+    trigger: {event: iteration_end, phase: train, every_n_iterations: 100}
+    inputs:
+      - from: {signal: source_expert_outputs}
+      - from: {signal: aligned_routing_weights}
+    transform: dmi_megatron_integration.signals.metrics:expert_output_cka
+    params: {expert_pairs: [[0, 1], [2, 3]]}
+    output:
+      - table: expert_output_cka
+        columns:
+          - {name: model_id, type: String}
+          - {name: global_batch_id, type: Int64}
+          - {name: attempt_id, type: Int32}
+          - {name: layer_no, type: Int32}
+          - {name: expert_a, type: Int64}
+          - {name: expert_b, type: Int64}
+          - {name: tokens, type: Int64}
+          - {name: cka, type: Nullable(Float64)}
