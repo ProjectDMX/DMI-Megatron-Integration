@@ -3044,7 +3044,10 @@ def test_real_megatron_qk_weights_once_per_state_with_recompute(tmp_path, pp_siz
         model_id=model_id, train_iters=train_iters, micro_batch_size=2,
         global_batch_size=4, nproc_per_node=ranks, pp_size=pp_size,
         tp_size=tp_size, database=database, table=table,
-        transformer_impl="transformer_engine" if layer_indices is not None else "local",
+        # Megatron rejects sequence parallelism with the local (torch) LayerNorm.
+        transformer_impl=(
+            "transformer_engine" if layer_indices is not None or tp_size > 1 else "local"
+        ),
         extra_args=[
             "--dmi-hook-selection", "q-weights,k-weights",
             "--group-query-attention", "--num-query-groups", "2",
