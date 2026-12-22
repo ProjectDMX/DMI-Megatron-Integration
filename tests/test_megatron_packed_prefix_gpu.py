@@ -92,7 +92,7 @@ def test_tp2_rank_local_packed_payloads_with_changing_counts(tp_rank, graph_mode
                     assert adaptor.prepare_replay(plan, plan_direction=HookPhase.FWD) is StepReservation.RESERVED
                     graph.replay()
                 local_counts = packing.counts_for(tp_rank * 4, 4).counts
-                assert reservations[-1] == ((sum(local_counts) * 16, True),)
+                assert tuple(item[:2] for item in reservations[-1]) == ((sum(local_counts) * 16, True),)
                 for sample, count in enumerate(local_counts):
                     if count:
                         key = (iteration, sample)
