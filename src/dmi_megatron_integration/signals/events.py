@@ -29,52 +29,92 @@ def matches(trigger, event):
     return event.training_iteration % trigger.get('every_n_iterations', 1) == 0
 
 
-def readiness_query(storage, event, expected_ranks):
-    """One statement: metadata consensus + filtered unique payload counts per rank."""
+def readiness_query(storage, event, expected_ranks, previous=()):
+    """One statement: metadata consensus + filtered unique payload counts per rank.
+
+    ``previous`` lists the steps of ``training_iteration.previous`` reads of a train
+    iteration root. Each referenced iteration with any iteration metadata in the
+    run must be ready as well; one without metadata never ran in this run (the
+    first step after start or resume) and does not block.
+    """
     ranks = tuple(sorted(set(expected_ranks)))
     if not ranks or any(type(rank) is not int or rank < 0 for rank in ranks):
         raise ValueError('Expected producer ranks must be explicitly configured')
-    iteration = event.event == 'iteration_end'
-    params = dict(run=event.run_id, phase=event.phase, batch=event.global_batch_id, eval=event.eval_index, training=event.training_iteration, ranks=ranks)
-    if iteration:
-        table = storage.table(storage.base_table + '_iteration_metadata')
-        metadata = f'''SELECT producer_rank, countDistinct(tuple(attempt_id, expected_tensor_count)) AS variants,
-            any(attempt_id) AS selected_attempt, any(expected_tensor_count) AS expected,
-            any(global_batch_id) AS start, any(global_batch_id)+1 AS end, count() AS present
-            FROM {table} WHERE model_id=%(run)s AND phase=%(phase)s AND global_batch_id=%(batch)s
-            AND eval_index=%(eval)s AND status=1 GROUP BY producer_rank'''
-        attempt_filter = 'AND p.attempt_id=m.selected_attempt'
-    else:
-        table = storage.table(storage.base_table + '_phase_metadata')
-        metadata = f'''SELECT producer_rank, countDistinct(tuple(global_batch_id_start, global_batch_id_end, expected_tensor_count)) AS variants,
-            toInt32(0) AS selected_attempt, any(expected_tensor_count) AS expected,
-            any(global_batch_id_start) AS start, any(global_batch_id_end) AS end, count() AS present
-            FROM {table} WHERE model_id=%(run)s AND phase=%(phase)s AND eval_index=%(eval)s
-            AND training_iteration_id=%(training)s AND boundary_type='exit' GROUP BY producer_rank'''
-        attempt_filter = ''
     from ..records.schema import TRAINING_ROW_COORDINATE_COLUMN_NAMES
     identity = ', '.join('p.' + quote(name) for name in TRAINING_ROW_COORDINATE_COLUMN_NAMES)
     selects = []
     for suffix in ('', '_scalar_float', '_scalar_int'):
         table = storage.table(storage.base_table + suffix)
         selects.append(f"SELECT * EXCEPT(value) FROM {table}" if suffix else f"SELECT * EXCEPT(dtype, shape, bytes) FROM {table}")
+    payload = ' UNION ALL '.join(selects)
+    iteration_table = storage.table(storage.base_table + '_iteration_metadata')
+    params = dict(run=event.run_id, phase=event.phase, batch=event.global_batch_id, eval=event.eval_index, training=event.training_iteration, ranks=list(ranks))
+    if event.event == 'iteration_end':
+        batches = [event.global_batch_id]
+        if event.phase == 'train':
+            batches += sorted({event.global_batch_id - int(step) for step in previous})
+        params.update(batches=batches, batch_set=tuple(batches))
+        # All metadata is independent of insertion order. Rows of any status show
+        # that an iteration ran in this run; only the advancing attempt is counted.
+        sql = f'''WITH m AS (
+            SELECT global_batch_id AS batch, producer_rank,
+              countDistinctIf(tuple(attempt_id, expected_tensor_count), status=1) AS variants,
+              anyIf(attempt_id, status=1) AS selected_attempt, anyIf(expected_tensor_count, status=1) AS expected,
+              countIf(status=1) AS present, count() AS seen
+            FROM {iteration_table} WHERE model_id=%(run)s AND phase=%(phase)s AND global_batch_id IN %(batch_set)s
+            AND eval_index=%(eval)s GROUP BY global_batch_id, producer_rank),
+          payload AS ({payload}),
+          counts AS (
+            SELECT p.global_batch_id AS batch, p.producer_rank AS producer_rank, uniqExact(tuple({identity})) AS actual
+            FROM payload p INNER JOIN m ON p.producer_rank=m.producer_rank AND p.global_batch_id=m.batch
+            WHERE p.model_id=%(run)s AND p.phase=%(phase)s AND p.global_batch_id IN %(batch_set)s
+            AND p.attempt_id=m.selected_attempt AND p.act_name != 'iteration_attempt_status'
+            GROUP BY p.global_batch_id, p.producer_rank
+          ), keys AS (SELECT arrayJoin(CAST(%(batches)s AS Array(Int64))) AS batch, arrayJoin(%(ranks)s) AS producer_rank),
+          per_batch AS (
+            SELECT k.batch AS batch, sum(m.seen) AS seen, any(m.selected_attempt) AS attempt_id,
+              toUInt8(min(m.present>0 AND m.variants=1 AND ifNull(c.actual,0)=m.expected)
+                AND uniqExact(m.selected_attempt)=1) AS ready
+            FROM keys k LEFT JOIN m ON k.batch=m.batch AND k.producer_rank=m.producer_rank
+            LEFT JOIN counts c ON k.batch=c.batch AND k.producer_rank=c.producer_rank GROUP BY k.batch)
+          SELECT toUInt8(countIf(batch=%(batch)s AND ready=1)=1 AND countIf(batch!=%(batch)s AND ready=0 AND seen>0)=0) AS ready,
+             anyIf(attempt_id, batch=%(batch)s) AS attempt_id, toInt64(%(batch)s) AS start, toInt64(%(batch)s)+1 AS end
+          FROM per_batch'''
+        return sql, params
+    phase_table = storage.table(storage.base_table + '_phase_metadata')
     # All metadata is independent of insertion order. Distinct attempts remain part
-    # of identity, including at phase end; only duplicate delivery collapses.
-    sql = f'''WITH m AS ({metadata}),
-      payload AS ({' UNION ALL '.join(selects)}),
+    # of identity, including at phase end; only duplicate delivery collapses. Reads
+    # of the event select advancing attempts through iteration metadata, so the
+    # range must also hold every attempt's metadata: per rank, their unique counts
+    # sum to the phase count, as the producer accumulates it.
+    sql = f'''WITH m AS (
+        SELECT producer_rank, countDistinct(tuple(global_batch_id_start, global_batch_id_end, expected_tensor_count)) AS variants,
+          any(expected_tensor_count) AS expected,
+          any(global_batch_id_start) AS start, any(global_batch_id_end) AS end, count() AS present
+        FROM {phase_table} WHERE model_id=%(run)s AND phase=%(phase)s AND eval_index=%(eval)s
+        AND training_iteration_id=%(training)s AND boundary_type='exit' GROUP BY producer_rank),
+      payload AS ({payload}),
       counts AS (
         SELECT p.producer_rank AS producer_rank, uniqExact(tuple({identity})) AS actual
         FROM payload p INNER JOIN m ON p.producer_rank=m.producer_rank
         WHERE p.model_id=%(run)s AND p.phase=%(phase)s
-        AND p.global_batch_id>=m.start AND p.global_batch_id<m.end {attempt_filter}
+        AND p.global_batch_id>=m.start AND p.global_batch_id<m.end
         AND p.act_name != 'iteration_attempt_status' GROUP BY p.producer_rank
+      ), attempts AS (
+        SELECT producer_rank, sum(expected) AS expected, max(variants) AS variants FROM (
+          SELECT i.producer_rank AS producer_rank, any(i.expected_tensor_count) AS expected,
+            countDistinct(tuple(i.status, i.expected_tensor_count)) AS variants
+          FROM {iteration_table} i INNER JOIN m ON i.producer_rank=m.producer_rank
+          WHERE i.model_id=%(run)s AND i.phase=%(phase)s AND i.eval_index=%(eval)s
+          AND i.global_batch_id>=m.start AND i.global_batch_id<m.end
+          GROUP BY i.producer_rank, i.global_batch_id, i.attempt_id) GROUP BY producer_rank
       ), ranks AS (SELECT arrayJoin(%(ranks)s) AS producer_rank)
-      SELECT toUInt8(count() > 0 AND min(m.present>0 AND m.variants=1 AND ifNull(c.actual,0)=m.expected)
-         AND uniqExact(m.selected_attempt)=1 AND uniqExact(tuple(m.start,m.end))=1) AS ready,
-         any(m.selected_attempt) AS attempt_id, any(m.start) AS start, any(m.end) AS end
+      SELECT toUInt8(count() > 0 AND min(m.present>0 AND m.variants=1 AND ifNull(c.actual,0)=m.expected
+           AND a.variants<=1 AND a.expected=m.expected) AND uniqExact(tuple(m.start,m.end))=1) AS ready,
+         toInt32(0) AS attempt_id, any(m.start) AS start, any(m.end) AS end
       FROM ranks r LEFT JOIN m ON r.producer_rank=m.producer_rank
-      LEFT JOIN counts c ON r.producer_rank=c.producer_rank'''
-    params['ranks'] = list(ranks)
+      LEFT JOIN counts c ON r.producer_rank=c.producer_rank
+      LEFT JOIN attempts a ON r.producer_rank=a.producer_rank'''
     return sql, params
 
 
@@ -96,8 +136,8 @@ class EventPoller:
         events.extend(Event(self.run_id, 'validation_end' if phase == 'valid' else 'phase_end', phase, training, eval_index=evaluation) for phase, training, evaluation in rows)
         return events
 
-    def ready(self, event):
-        query, params = readiness_query(self.storage, event, self.expected_ranks)
+    def ready(self, event, previous=()):
+        query, params = readiness_query(self.storage, event, self.expected_ranks, previous)
         rows = self.storage.client.execute(query, params)
         if not rows or not rows[0][0]:
             return None

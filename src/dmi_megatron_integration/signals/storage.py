@@ -148,7 +148,7 @@ class ClickHouseStorage:
             self.client.execute(f'INSERT INTO {self.table(name)} ({names}) VALUES', data, settings={'async_insert': 0})
 
     def compile_query(self, query, event, virtuals):
-        params, external, aliases = {}, [], {}
+        params, external, aliases, inputs = {}, [], {}, []
         def bind(value):
             key = f'p{len(params)}'
             params[key] = value
@@ -169,18 +169,10 @@ class ClickHouseStorage:
                 external.append({'name': temporary, 'structure': schema, 'data': encode_rows(rows, output.columns)})
                 sql = quote(temporary)
             aliases[alias] = (source, {n for n, _ in schema})
-            return sql + ' AS ' + quote(alias)
-        sql_from = source_sql(query['from'])
+            inputs.append((sql, alias))
+        source_sql(query['from'])
         for join in query.get('joins', []):
-            kind = join.get('type', 'inner').upper()
-            sql_from += f' {kind} JOIN ' + source_sql(join['from'])
-            if kind != 'CROSS':
-                predicates = []
-                for condition in join['on']:
-                    if condition['op'] not in ('=', '!=', '<', '<=', '>', '>='):
-                        raise ValueError('Unsupported join comparison')
-                    predicates.append(f"{quote(condition['left'])} {condition['op']} {quote(condition['right'])}")
-                sql_from += ' ON ' + ' AND '.join(predicates)
+            source_sql(join['from'])
         def selected(selection):
             field = selection['column'] if isinstance(selection, Mapping) else selection
             rename = selection.get('as') if isinstance(selection, Mapping) else None
@@ -219,15 +211,15 @@ class ClickHouseStorage:
             else:
                 conditions.append(quote(name) + ' = ' + bind(value))
         scope = query.get('scope', {})
-        for alias, (source, columns) in aliases.items():
-            def field(name):
-                return quote(alias + '.' + name)
+        def source_filters(columns):
+            """Automatic run and scope filters of one input, applied before any join."""
+            filters = []
             if 'model_id' in columns:
-                conditions.append(field('model_id') + ' = ' + bind(event.run_id))
+                filters.append(quote('model_id') + ' = ' + bind(event.run_id))
             elif 'run_id' in columns:
-                conditions.append(field('run_id') + ' = ' + bind(event.run_id))
+                filters.append(quote('run_id') + ' = ' + bind(event.run_id))
             if 'phase' in scope and 'phase' in columns:
-                conditions.append(field('phase') + ' = ' + bind(scope['phase']))
+                filters.append(quote('phase') + ' = ' + bind(scope['phase']))
             if 'layers' in scope and 'layer_no' in columns:
                 layers = []
                 for index in scope['layers']:
@@ -239,18 +231,18 @@ class ClickHouseStorage:
                         raise ValueError('Layer index outside model')
                     layers.append(index)
                 # Model-level rows (layer_no = -1) belong to no layer and are kept.
-                conditions.append('(' + field('layer_no') + ' IN ' + bind(tuple(layers))
-                                  + ' OR ' + field('layer_no') + ' = -1)')
+                filters.append('(' + quote('layer_no') + ' IN ' + bind(tuple(layers))
+                               + ' OR ' + quote('layer_no') + ' = -1)')
             if scope.get('event') == 'current':
                 if 'phase' in columns:
-                    conditions.append(field('phase') + ' = ' + bind(event.phase))
+                    filters.append(quote('phase') + ' = ' + bind(event.phase))
                 if 'global_batch_id' in columns:
                     if event.event == 'iteration_end':
-                        conditions.append(field('global_batch_id') + ' = ' + bind(event.global_batch_id))
+                        filters.append(quote('global_batch_id') + ' = ' + bind(event.global_batch_id))
                         if 'attempt_id' in columns:
-                            conditions.append(field('attempt_id') + ' = ' + bind(event.attempt_id))
+                            filters.append(quote('attempt_id') + ' = ' + bind(event.attempt_id))
                     else:
-                        conditions.extend([field('global_batch_id') + ' >= ' + bind(event.start), field('global_batch_id') + ' < ' + bind(event.end)])
+                        filters.extend([quote('global_batch_id') + ' >= ' + bind(event.start), quote('global_batch_id') + ' < ' + bind(event.end)])
                         if {'phase', 'global_batch_id', 'attempt_id', 'model_id'} <= columns:
                             # Advancing attempts only, as for iteration_end and training_iteration.
                             meta = self.table(self.base_table + '_iteration_metadata')
@@ -259,33 +251,33 @@ class ClickHouseStorage:
                                           'global_batch_id >= ' + bind(event.start),
                                           'global_batch_id < ' + bind(event.end)]
                             keys = ('phase', 'global_batch_id', 'attempt_id')
-                            conditions.append('tuple(' + ', '.join(field(k) for k in keys) + ') IN (SELECT '
-                                              + ', '.join(quote(k) for k in keys) + ' FROM ' + meta
-                                              + ' WHERE ' + ' AND '.join(predicates) + ')')
+                            filters.append('tuple(' + ', '.join(quote(k) for k in keys) + ') IN (SELECT '
+                                           + ', '.join(quote(k) for k in keys) + ' FROM ' + meta
+                                           + ' WHERE ' + ' AND '.join(predicates) + ')')
                 elif 'training_iteration_id' in columns:
-                    conditions.append(field('training_iteration_id') + ' = ' + bind(event.training_iteration))
+                    filters.append(quote('training_iteration_id') + ' = ' + bind(event.training_iteration))
             if 'previous' in scope.get('training_iteration', {}):
                 if event.event != 'iteration_end' or event.phase != 'train':
                     raise ValueError('training_iteration.previous needs a train iteration_end root')
                 steps = scope['training_iteration']['previous']
                 if 'training_iteration_id' in columns:
-                    conditions.append(field('training_iteration_id') + ' = ' + bind(event.training_iteration - steps))
+                    filters.append(quote('training_iteration_id') + ' = ' + bind(event.training_iteration - steps))
                 elif {'phase', 'global_batch_id', 'model_id'} <= columns:
                     batch = event.global_batch_id - steps
-                    conditions.extend([field('phase') + " = 'train'", field('global_batch_id') + ' = ' + bind(batch)])
+                    filters.extend([quote('phase') + " = 'train'", quote('global_batch_id') + ' = ' + bind(batch)])
                     if 'attempt_id' in columns:
                         # The advancing attempt only; the initial snapshot (attempt -1) is not one.
                         meta = self.table(self.base_table + '_iteration_metadata')
-                        conditions.append(field('attempt_id') + ' IN (SELECT attempt_id FROM ' + meta
-                                          + ' WHERE model_id = ' + bind(event.run_id) + " AND status = 1 AND phase = 'train'"
-                                          + ' AND global_batch_id = ' + bind(batch) + ')')
+                        filters.append(quote('attempt_id') + ' IN (SELECT attempt_id FROM ' + meta
+                                       + ' WHERE model_id = ' + bind(event.run_id) + " AND status = 1 AND phase = 'train'"
+                                       + ' AND global_batch_id = ' + bind(batch) + ')')
                 else:
                     raise ValueError('training_iteration.previous needs iteration metadata or a training_iteration_id column')
-                continue
+                return filters
             if 'training_iteration' in scope:
                 bounds = scope['training_iteration']
                 if 'training_iteration_id' in columns:
-                    target = field('training_iteration_id')
+                    target = quote('training_iteration_id')
                 elif {'phase', 'global_batch_id', 'model_id'} <= columns:
                     # Validation IDs are phase-local. Resolve history via metadata
                     # inside this same SQL, without a correlated subquery.
@@ -295,13 +287,32 @@ class ClickHouseStorage:
                         if bound in bounds:
                             predicates.append('training_iteration_id ' + op + ' ' + bind(bounds[bound]))
                     keys = ['phase', 'global_batch_id'] + (['attempt_id'] if 'attempt_id' in columns else [])
-                    conditions.append('tuple(' + ', '.join(field(k) for k in keys) + ') IN (SELECT ' + ', '.join(quote(k) for k in keys) + ' FROM ' + meta + ' WHERE ' + ' AND '.join(predicates) + ')')
-                    continue
+                    filters.append('tuple(' + ', '.join(quote(k) for k in keys) + ') IN (SELECT ' + ', '.join(quote(k) for k in keys) + ' FROM ' + meta + ' WHERE ' + ' AND '.join(predicates) + ')')
+                    return filters
                 else:
                     raise ValueError('training_iteration scope needs iteration metadata or a training_iteration_id column')
                 for name, op in [('through', '<='), ('from', '>=')]:
                     if name in bounds:
-                        conditions.append(target + ' ' + op + ' ' + bind(bounds[name]))
+                        filters.append(target + ' ' + op + ' ' + bind(bounds[name]))
+            return filters
+        def filtered(sql, alias):
+            # Filtering each input before the join keeps the unmatched rows of
+            # LEFT, RIGHT and FULL joins; explicit WHERE applies to the result.
+            filters = source_filters(aliases[alias][1])
+            if filters:
+                sql = '(SELECT * FROM ' + sql + ' WHERE ' + ' AND '.join(filters) + ')'
+            return sql + ' AS ' + quote(alias)
+        sql_from = filtered(*inputs[0])
+        for join, source in zip(query.get('joins', []), inputs[1:]):
+            kind = join.get('type', 'inner').upper()
+            sql_from += f' {kind} JOIN ' + filtered(*source)
+            if kind != 'CROSS':
+                predicates = []
+                for condition in join['on']:
+                    if condition['op'] not in ('=', '!=', '<', '<=', '>', '>='):
+                        raise ValueError('Unsupported join comparison')
+                    predicates.append(f"{quote(condition['left'])} {condition['op']} {quote(condition['right'])}")
+                sql_from += ' ON ' + ' AND '.join(predicates)
         sql = 'SELECT ' + ', '.join(expr for x in query.get('select', ['*']) for expr in selected(x)) + ' FROM ' + sql_from
         if conditions:
             sql += ' WHERE ' + ' AND '.join(conditions)

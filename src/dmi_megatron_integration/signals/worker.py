@@ -79,7 +79,8 @@ class SignalWorker:
             pending = [s for s in self.registry.signals.values() if matches(s.trigger, candidate) and (s.name,) + key not in completed]
             if not pending:
                 continue
-            event = poller.ready(candidate)
+            previous = frozenset().union(*(self.registry.previous[s.name] for s in pending))
+            event = poller.ready(candidate, previous)
             if event is None:
                 continue
             self._execute_event(pending, event)

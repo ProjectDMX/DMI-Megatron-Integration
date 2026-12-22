@@ -43,3 +43,16 @@ class Registry:
             visited.add(name)
         for name in dependencies:
             visit(name)
+        # Steps of training_iteration.previous reads of each Signal, including
+        # those of the on-demand helpers it reaches; readiness waits for them.
+        self.previous = {}
+        def previous(name):
+            if name not in self.previous:
+                steps = {query.get('scope', {}).get('training_iteration', {}).get('previous')
+                         for query in self.signals[name].inputs} - {None}
+                for dependency in dependencies[name]:
+                    steps |= previous(dependency)
+                self.previous[name] = frozenset(steps)
+            return self.previous[name]
+        for name in dependencies:
+            previous(name)

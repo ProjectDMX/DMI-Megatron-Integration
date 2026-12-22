@@ -203,6 +203,8 @@ def test_phase_waits_for_failed_attempts_and_late_earlier_batches(storage):
         storage._insert('raw_phase_metadata',[row,row],columns)
         payload(storage,coords,rank,0,batch=2,phase='valid')
         payload(storage,coords,rank,1,batch=1,phase='valid')
+        for attempt,status,batch in [(0,0,1),(1,1,1),(0,1,2)]:
+            iteration_meta(storage,rank,attempt,1,status=status,batch=batch,phase='valid')
     poll=EventPoller(storage,run_id='r',expected_ranks=[0,1]);e=Event('r','validation_end','valid',600000)
     assert poll.ready(e) is None
     payload(storage,coords,0,0,batch=1,phase='valid')
@@ -385,7 +387,7 @@ class _ReadyPoller:
     def candidates(self):
         return list(self.events)
 
-    def ready(self, event):
+    def ready(self, event, previous=()):
         return replace(event, start=event.training_iteration, end=event.training_iteration + 1)
 
 
@@ -702,3 +704,95 @@ def test_previous_scope_requires_a_train_iteration_root(storage):
     query = {'from': {'table': 'raw'}, 'select': ['*'], 'scope': {'training_iteration': {'previous': 1}}}
     with pytest.raises(ValueError, match='previous'):
         storage.read(query, Event('r', 'validation_end', 'valid', 7), {})
+
+
+def count_rows(rows):
+    return ([{'n': len(rows)}],)
+
+
+def current_and_previous(current, previous):
+    return ([{'current': current[0].n, 'previous': previous[0].n}],)
+
+
+def _count_signal(name, scope, output):
+    return dict(name=name, trigger={'event': 'on_demand'},
+                inputs=[{'from': {'table': 'raw'}, 'select': ['*'], 'scope': scope}],
+                transform='tests.test_signals:count_rows',
+                output=[{'signal': output, 'columns': [{'name': 'n', 'type': 'Int64'}]}])
+
+
+def _previous_worker(storage):
+    """A train root whose previous-iteration read is reached through a helper."""
+    root = dict(name='pair', trigger={'event': 'iteration_end', 'phase': 'train'},
+                inputs=[{'from': {'signal': 'current_n'}, 'select': ['*']},
+                        {'from': {'signal': 'previous_n'}, 'select': ['*']}],
+                transform='tests.test_signals:current_and_previous',
+                output=[{'table': 'pair_out', 'columns': [{'name': 'current', 'type': 'Int64'},
+                                                          {'name': 'previous', 'type': 'Int64'}]}])
+    registry = parse_config({'signals': [root, _count_signal('cur', {'event': 'current'}, 'current_n'),
+                                         _count_signal('prev', {'training_iteration': {'previous': 1}}, 'previous_n')]})
+    assert registry.previous['pair'] == {1}
+    return SignalWorker(registry, storage), EventPoller(storage, run_id='r', expected_ranks=[0])
+
+
+def test_phase_waits_for_late_iteration_metadata(storage):
+    coords = capture_tables(storage)
+    root = dict(name='phase_count', trigger={'event': 'phase_end', 'phase': 'train'},
+                inputs=[{'from': {'table': 'raw'}, 'select': ['*'], 'scope': {'event': 'current'}}],
+                transform='tests.test_signals:count_rows',
+                output=[{'table': 'phase_count_out', 'columns': [{'name': 'n', 'type': 'Int64'}]}])
+    worker = SignalWorker(parse_config({'signals': [root]}), storage)
+    poller = EventPoller(storage, run_id='r', expected_ranks=[0])
+    payload(storage, coords, 0, 0)
+    payload(storage, coords, 0, 1)  # Attempt 0 was retried by attempt 1.
+    columns = storage.schema('raw_phase_metadata')
+    storage._insert('raw_phase_metadata', [dict(zip([n for n, _ in columns], ('r', 'train', 1, 0, 0, 'exit', 1, 2, 2)))], columns)
+    assert worker.poll_once(poller) == []  # Payload complete, no attempt metadata yet.
+    iteration_meta(storage, 0, 1, 1)
+    assert worker.poll_once(poller) == []  # The retried attempt's metadata is still missing.
+    iteration_meta(storage, 0, 0, 1, status=0)
+    assert [name for name, _ in worker.poll_once(poller)] == ['phase_count']
+    assert storage.client.execute('SELECT n FROM ' + storage.table('phase_count_out')) == [(1,)]
+
+
+def test_previous_scope_waits_for_a_late_previous_iteration(storage):
+    coords = capture_tables(storage)
+    worker, poller = _previous_worker(storage)
+    _train_iteration(storage, coords, 2, [0])
+    iteration_meta(storage, 0, 0, 1, batch=1)  # Iteration 1 ran; its payload is late.
+    assert worker.poll_once(poller) == []
+    payload(storage, coords, 0, 0, batch=1, phase='train')
+    assert sorted(e.global_batch_id for _, e in worker.poll_once(poller)) == [1, 2]
+    rows = storage.client.execute('SELECT current, previous FROM ' + storage.table('pair_out'))
+    assert sorted(rows) == [(1, 0), (1, 1)]
+
+
+def test_previous_scope_allows_an_absent_predecessor(storage):
+    coords = capture_tables(storage)
+    worker, poller = _previous_worker(storage)
+    _train_iteration(storage, coords, 4, [-1])  # Initial snapshot only: no iteration 4 in this run.
+    _train_iteration(storage, coords, 5, [0])
+    assert [e.global_batch_id for _, e in worker.poll_once(poller)] == [5]
+    assert storage.client.execute('SELECT current, previous FROM ' + storage.table('pair_out')) == [(1, 0)]
+
+
+@pytest.mark.parametrize('kind, expected', [
+    ('inner', [(1, 1)]),
+    ('left', [(1, 1), (2, 0)]),
+    ('right', [(0, 4), (1, 1)]),
+    ('full', [(0, 4), (1, 1), (2, 0)]),
+])
+def test_joins_filter_each_input_before_joining(storage, kind, expected):
+    columns = [('model_id', 'String'), ('id', 'Int64')]
+    seed(storage, 'left_in', columns, [{'model_id': 'r', 'id': 1}, {'model_id': 'r', 'id': 2},
+                                       {'model_id': 'other', 'id': 4}])
+    seed(storage, 'right_in', columns, [{'model_id': 'r', 'id': 1}, {'model_id': 'r', 'id': 4},
+                                        {'model_id': 'other', 'id': 2}])
+    query = {'from': {'table': 'left_in', 'as': 'a'},
+             'joins': [{'type': kind, 'from': {'table': 'right_in', 'as': 'b'},
+                        'on': [{'left': 'a.id', 'op': '=', 'right': 'b.id'}]}],
+             'select': [{'column': 'a.id', 'as': 'a_id'}, {'column': 'b.id', 'as': 'b_id'}]}
+    event = Event('r', 'validation_end', 'valid', 1)
+    assert sorted((r.a_id, r.b_id) for r in storage.read(query, event, {})) == expected
+    query['where'] = {'b.id': 0}  # Explicit predicates apply to the joined rows.
+    assert sorted((r.a_id, r.b_id) for r in storage.read(query, event, {})) == [x for x in expected if x[1] == 0]

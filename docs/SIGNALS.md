@@ -88,6 +88,9 @@ See [`examples/signals/monitoring.yaml`](../examples/signals/monitoring.yaml) an
   Inputs can join multiple real/virtual sources with explicit aliases and `on`
   comparisons. Virtual references must resolve to `on_demand` producers,
   including when used in joins. Forward references work; cycles are rejected.
+  The run filter (`model_id`/`run_id`) and `scope` filters apply to each source
+  before the join, so `left`, `right` and `full` joins keep unmatched rows;
+  `where` applies to the joined rows.
 - `select` accepts column names, `*`, `alias.*`, and
   `{column: alias.column, as: result_name}`. Name an entire logical Tensor column
   to select its dtype/shape/bytes representation and decode it into a CPU tensor.
@@ -109,7 +112,11 @@ See [`examples/signals/monitoring.yaml`](../examples/signals/monitoring.yaml) an
   earlier iteration of a train `iteration_end` root (its advancing attempt), for
   example the previous weight snapshot. The initial/resume snapshot (attempt -1)
   is not an attempt and is never returned. It cannot be combined with `from`,
-  `through` or `scope.event`, and fails under any other root event.
+  `through` or `scope.event`, and fails under any other root event. The root,
+  including reads in the on-demand Signals it uses, waits until each referenced
+  iteration is ready. An iteration without any iteration metadata in the run
+  (such as the one before the first step after start or resume) does not block
+  and reads no rows.
 - `params` is an optional mapping passed to the transform as keyword arguments
   after the positional inputs. Without `params` the transform receives only its
   inputs.
@@ -233,6 +240,9 @@ unique payload counts must exactly equal the expected counts. Phase readiness
 uses one statement over the declared batch range, including **all attempts**;
 only duplicate insertion of the same identity is deduplicated. A late earlier
 batch therefore prevents phase readiness even when the final batch is stored.
+Each rank's iteration metadata for the range must also be stored: the counts of
+its attempts must add up to the phase count, since `scope.event: current` reads
+select advancing attempts through that metadata.
 Training publishes metadata asynchronously and does not poll the database.
 
 Use a **new base table** for schema-v3 capture. Old tables are not silently
