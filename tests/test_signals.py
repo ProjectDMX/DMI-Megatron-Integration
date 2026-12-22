@@ -864,76 +864,44 @@ def test_previous_scope_across_resume_blocks_only_on_in_run_steps(storage):
     assert poller.ready(event, frozenset({1, 2})) is not None  # Step 4 did not run in this process.
 
 
-def _resume_cleanup_sql():
-    from pathlib import Path
-    text = (Path(__file__).parents[1] / 'docs' / 'SIGNALS.md').read_text()
-    section = text[text.index('## Resume from a checkpoint'):]
-    block = section[section.index('```sql\n') + len('```sql\n'):]
-    return block[:block.index('```')]
-
-
-def test_documented_resume_cleanup_removes_steps_after_the_checkpoint(storage):
-    from clickhouse_driver import Client
+def test_skipped_step_completes_its_phase_and_reads_empty_as_previous(storage):
     coords = capture_tables(storage)
-    storage.create('raw_eval_phase_boundary', [('model_id', 'String'), ('training_iteration_id', 'Int64'),
-                                               ('phase', 'String'), ('eval_index', 'Int32'),
-                                               ('boundary_type', 'String'), ('next_global_batch_id', 'Int64')])
-    scalar = coords + [('value', 'Float64')]
-    # A process ran steps 1-5 with validation after steps 2 and 4 and stopped at step 5.
-    for step in range(1, 6):
-        payload(storage, coords, 0, 0, batch=step, phase='train')
-        _metadata_row(storage, phase='train', batch=step, training=step, count=2)
-        row = {n: 0 for n, _ in coords}
-        row.update(model_id='r', act_name='grad_norm', direction='iter', phase='train', global_batch_id=step)
-        storage._insert('raw_scalar_float', [dict(row, value=float(step))], scalar)
-        storage.record_completed('r', [('pair', 'iteration_end', 'train', step, step, 0)])
-    for training, batch in ((2, 1), (4, 2)):
-        _metadata_row(storage, phase='valid', batch=batch, training=training)
-        payload(storage, coords, 0, 0, batch=batch, phase='valid')
-        for boundary, start, end in (('entry', batch, batch), ('exit', batch, batch + 1)):
-            _phase_row(storage, phase='valid', training=training, boundary=boundary, start=start, end=end, count=1)
-        columns = storage.schema('raw_eval_phase_boundary')
-        storage._insert('raw_eval_phase_boundary', [dict(zip([n for n, _ in columns], ('r', training, 'valid', 0, 'exit', batch + 1)))], columns)
-        storage.record_completed('r', [('val', 'validation_end', 'valid', training, 0, 0)])
-    for training, start, end in ((2, 1, 3), (4, 3, 5)):
-        _phase_row(storage, phase='train', training=training, boundary='exit', start=start, end=end, count=end - start)
-    payload(storage, coords, 0, 0, batch=4, model='other')  # Another run is untouched.
-    _metadata_row(storage, phase='train', batch=4, training=4, model='other')
+    worker, poller = _previous_worker(storage)
+    _train_iteration(storage, coords, 1, [0])
+    _metadata_row(storage, phase='train', batch=2, training=2, count=0, status=2)  # Step 2 was skipped.
+    _train_iteration(storage, coords, 3, [0])
+    _phase_row(storage, phase='train', training=3, boundary='exit', start=1, end=4, count=2)
+    assert poller.ready(Event('r', 'phase_end', 'train', 3)) is not None
+    assert sorted(e.global_batch_id for _, e in worker.poll_once(poller)) == [1, 3]
+    rows = storage.client.execute('SELECT current, previous FROM ' + storage.table('pair_out'))
+    assert sorted(rows) == [(1, 0), (1, 0)]
 
-    def rows(table, *columns):
-        return sorted(storage.client.execute(f"SELECT {', '.join(columns)} FROM {storage.table(table)}"))
 
-    sql = _resume_cleanup_sql().replace('dmi_training_tensors', 'raw')
-    sql = sql.replace('{run:String}', "'r'").replace('{checkpoint:Int64}', '2')
-    client = Client('localhost', database=storage.database)
-    try:
-        for statement in sql.split(';'):
-            if statement.strip():
-                client.execute(statement)
-    finally:
-        client.disconnect()
-    assert rows('raw', 'model_id', 'phase', 'global_batch_id') == [
-        ('other', 'train', 4), ('r', 'train', 1), ('r', 'train', 2), ('r', 'valid', 1)]
-    assert rows('raw_scalar_float', 'global_batch_id') == [(1,), (2,)]
-    assert rows('raw_iteration_metadata', 'model_id', 'phase', 'training_iteration_id') == [
-        ('other', 'train', 4), ('r', 'train', 1), ('r', 'train', 2), ('r', 'valid', 2)]
-    assert rows('raw_phase_metadata', 'phase', 'training_iteration_id', 'boundary_type') == [
-        ('train', 2, 'exit'), ('valid', 2, 'entry'), ('valid', 2, 'exit')]
-    assert rows('raw_eval_phase_boundary', 'training_iteration_id') == [(2,)]
-    assert storage.load_completed('r') == {('pair', 'iteration_end', 'train', 1, 1, 0),
-                                           ('pair', 'iteration_end', 'train', 2, 2, 0),
-                                           ('val', 'validation_end', 'valid', 2, 0, 0)}
+def test_previous_scope_waits_until_every_rank_reports_the_skip(storage):
+    coords = capture_tables(storage)
+    poller = EventPoller(storage, run_id='r', expected_ranks=[0, 1])
+    for rank in (0, 1):
+        payload(storage, coords, rank, 0, batch=3)
+        _metadata_row(storage, phase='train', batch=3, training=3, rank=rank)
+    event = Event('r', 'iteration_end', 'train', 3, 3)
+    assert poller.ready(event, frozenset({1})) is None  # Step 2 ran in this process; nothing reported yet.
+    _metadata_row(storage, phase='train', batch=2, training=2, count=0, status=2, rank=0)
+    assert poller.ready(event, frozenset({1})) is None
+    _metadata_row(storage, phase='train', batch=2, training=2, count=0, status=2, rank=1)
+    assert poller.ready(event, frozenset({1})) is not None
 
-    # The resumed process reruns step 3 with new values.
+
+def test_phase_count_excludes_an_initial_weight_snapshot(storage):
+    coords = capture_tables(storage)
     poller = EventPoller(storage, run_id='r', expected_ranks=[0])
-    payload(storage, coords, 0, 0, batch=3, phase='train', data=b'\x00\x00\x80\x3f')
-    _metadata_row(storage, phase='train', batch=3, training=3, first=3)
-    event = poller.ready(Event('r', 'iteration_end', 'train', 3, 3), frozenset({1}))
-    assert event is not None
-    current = storage.read({'from': {'table': 'raw'}, 'select': ['*'], 'scope': {'event': 'current'}}, event, {})
-    assert [row.value.tolist() for row in current] == [[1.0]]
-    previous = {'from': {'table': 'raw'}, 'select': ['*'], 'scope': {'training_iteration': {'previous': 1}}}
-    assert [row.global_batch_id for row in storage.read(previous, event, {})] == [2]
+    for step in (1, 2):
+        payload(storage, coords, 0, 0, batch=step)
+        _metadata_row(storage, phase='train', batch=step, training=step)
+    _phase_row(storage, phase='train', training=2, boundary='exit', start=1, end=3, count=2)
+    phase = Event('r', 'phase_end', 'train', 2)
+    assert poller.ready(phase) is not None
+    payload(storage, coords, 0, -1, batch=2)  # An initial weight snapshot inside the range.
+    assert poller.ready(phase) is not None
 
 
 @pytest.mark.parametrize('join_use_nulls', [0, 1])

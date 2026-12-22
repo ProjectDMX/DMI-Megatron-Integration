@@ -1,8 +1,10 @@
-"""Expected record counts cover only descriptors that were scheduled.
+"""Expected record counts and invocation ids cover only descriptors that were
+scheduled.
 
 Rows encoded for a descriptor that is then refused (a hook-time check, a
 template the native side rejects, an oversized replay) are taken back, so
-``take_expected_count`` matches the rows the sink receives.
+``take_expected_count`` matches the rows the sink receives, and a retry of
+the same output gets the invocation id the refused attempt had.
 """
 import json
 
@@ -199,10 +201,11 @@ class _Adaptor:
         self.adaptor.begin_attempt(phase="train", global_batch_id=1, attempt_id=0)
         self.fmt.count_records = True
 
-    def event(self, microbatch):
+    def event(self, microbatch, dataset_ids=()):
         self.adaptor.clear_current_event()
         self.adaptor.set_current_event(MegatronTrainingContext(
-            global_batch_id=1, microbatch_id=microbatch, valid_counts=(1, 1)))
+            global_batch_id=1, microbatch_id=microbatch, valid_counts=(1, 1),
+            dataset_ids=dataset_ids))
 
     def capture(self):
         self.event(0)
@@ -304,3 +307,48 @@ def test_oversized_replay_hit_is_not_counted(adaptor):
     adaptor.event(3)
     assert adaptor.replay(graph, plan) is StepReservation.RESERVED
     assert adaptor.finish() == (4, 4)
+
+
+def _invocations(root):
+    return sorted({(row["microbatch_id"], row["invocation_id"])
+                   for row in _sink_rows(root, "probe")})
+
+
+@pytest.mark.parametrize("path", ["eager", "replay"])
+@pytest.mark.parametrize("failure", ["encoding", "submit"])
+def test_retry_of_a_refused_output_keeps_invocation_zero(adaptor, monkeypatch, path, failure):
+    graph, plan = adaptor.capture() if path == "replay" else (None, None)
+
+    def emit():
+        if graph is None:
+            adaptor.hook(adaptor.local)
+        else:
+            assert adaptor.replay(graph, plan) is StepReservation.RESERVED
+
+    if failure == "encoding":
+        adaptor.event(1, dataset_ids=(0, 1 << 31))
+    else:
+        adaptor.event(1, dataset_ids=(0, 1))
+        monkeypatch.setattr(adaptor.runtime, "_combined_submit", _refuse_submit)
+    with pytest.raises(ValueError):
+        emit()
+    monkeypatch.undo()
+    monkeypatch.setattr(hook_point, "_MONITORING_DEBUG", False)
+    adaptor.event(1, dataset_ids=(0, 1))  # The same microbatch in the same attempt.
+    emit()
+    assert adaptor.finish() == (2, 2)
+    assert _invocations(adaptor.root) == [(1, 0)]
+
+
+def test_retry_of_an_oversized_replay_hit_keeps_invocation_zero(adaptor):
+    graph, plan = adaptor.capture()
+    adaptor.event(1)
+    assert adaptor.replay(graph, plan) is StepReservation.RESERVED
+    adaptor.templates.oversized = True
+    adaptor.event(2)
+    assert adaptor.replay(graph, plan) is StepReservation.OVERSIZED
+    adaptor.templates.oversized = False
+    adaptor.event(2)  # The same microbatch in the same attempt.
+    assert adaptor.replay(graph, plan) is StepReservation.RESERVED
+    assert adaptor.finish() == (4, 4)
+    assert _invocations(adaptor.root) == [(1, 0), (2, 0)]

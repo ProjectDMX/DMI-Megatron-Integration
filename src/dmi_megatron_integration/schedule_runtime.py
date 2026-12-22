@@ -23,6 +23,7 @@ from .adapter import (
 )
 from dmi.api.v1 import ProducerPlan, StepReservation
 from .hooks.specs import DimSpec, HookPhase, MegatronDistributedInfo
+from .records.schema import SKIPPED_ITERATION_STATUS
 from .records.format import (
     EVALUATION_BOUNDARY_CELL_TYPES,
     EVALUATION_BOUNDARY_LAYOUT_NAME,
@@ -312,7 +313,8 @@ class MegatronScheduleRuntime:
             )
         accepted = sum(status == 1 for status in self._attempt_statuses.values())
         aborted = sum(status == -1 for status in self._attempt_statuses.values())
-        normal_boundary = finished == checkpoint_iteration and accepted == 1
+        skipped = sum(status == SKIPPED_ITERATION_STATUS for status in self._attempt_statuses.values())
+        normal_boundary = finished == checkpoint_iteration and (accepted == 1 or skipped == 1)
         rerun_boundary = finished == checkpoint_iteration + 1 and aborted == 1
         if not normal_boundary and not rerun_boundary:
             raise RuntimeError(
@@ -457,6 +459,19 @@ class MegatronScheduleRuntime:
         self._active_attempt_id = None
         self._next_attempt_id = 0
         self._attempt_statuses.clear()
+
+    def skip_iteration(self, global_batch_id: int) -> None:
+        """Record a train step that the training loop skipped without running it.
+
+        Every rank publishes one iteration metadata entry with the skipped
+        status and no expected rows: the step completes its phase's batch
+        coverage, is never a root event, and a ``previous`` read of it is empty.
+        """
+        self.begin_logical_iteration(global_batch_id)
+        self._submit_iteration_metadata(0, SKIPPED_ITERATION_STATUS, False)
+        self._attempt_statuses[0] = SKIPPED_ITERATION_STATUS
+        self._logical_training_iteration_id = None
+        self._last_finished_training_id = int(global_batch_id)
 
     def begin_attempt(self, attempt_id: int) -> None:
         if self._logical_training_iteration_id is None:
@@ -1478,6 +1493,11 @@ def dmi_finish_logical_iteration() -> None:
         _active_runtime.finish_logical_iteration()
 
 
+def dmi_skip_iteration(global_batch_id: int) -> None:
+    if _active_runtime is not None:
+        _active_runtime.skip_iteration(global_batch_id)
+
+
 def dmi_begin_attempt(attempt_id: int) -> None:
     if _active_runtime is not None:
         _active_runtime.begin_attempt(attempt_id)
@@ -1817,6 +1837,7 @@ __all__ = [
     "dmi_seal_current_phase",
     "dmi_set_dataset_id_override",
     "dmi_set_current_event",
+    "dmi_skip_iteration",
     "dmi_take_local_backward_token",
     "get_active_megatron_schedule_runtime",
     "set_active_megatron_schedule_runtime",

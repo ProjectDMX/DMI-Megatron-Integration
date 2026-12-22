@@ -458,6 +458,28 @@ class InvocationIdAllocator:
         self._next_by_key[key] = invocation_id + 1
         return invocation_id
 
+    def release(self, invocation_id: int, **allocation: Any) -> None:
+        """Take back ``invocation_id`` when no descriptor was scheduled with it.
+
+        ``allocation`` holds ``allocate()``'s fields except ``record_type``,
+        which the output ID determines. Only the latest ID of its key is taken
+        back, so a second release of the same ID changes nothing. Outside the
+        active attempt there is nothing to take back.
+        """
+        if self._active is None or (
+            str(allocation["model_id"]), str(allocation["phase"]),
+            int(allocation["global_batch_id"]), int(allocation["attempt_id"]),
+        ) != self._active:
+            return
+        partial = self._key(record_type=0, **allocation)[:-1]
+        for key, next_id in self._next_by_key.items():
+            if key[:-1] == partial and next_id == invocation_id + 1:
+                if invocation_id:
+                    self._next_by_key[key] = invocation_id
+                else:
+                    del self._next_by_key[key]
+                return
+
     def is_first(self, **allocation: Any) -> bool:
         """Whether ``allocate(**allocation)`` would return 0, without allocating."""
         return self._key(**allocation) not in self._next_by_key
@@ -1005,6 +1027,10 @@ class MegatronAdaptor:
             if bool(activation_recompute_enabled) and retain_recompute
             else None
         )
+        record_format = getattr(self.record_runtime, "_format", None)
+        if hasattr(record_format, "release_invocation"):
+            record_format.release_invocation = (
+                self._release_invocation if self.invocation_allocator is not None else None)
         if metadata_context is not None:
             # Recompute re-runs retained hooks inside the backward of their
             # microbatch, after later forwards refilled the forward slot.
@@ -1470,7 +1496,14 @@ class MegatronAdaptor:
         if self._plan_is_oversized(selected, total):
             return StepReservation.OVERSIZED
         metadata = tuple(self._record_metadata(replay_ctx, item) for item in state.semantics)
-        return self.record_runtime.prepare_replay(selected, metadata, reservation_bytes=sizes)
+        try:
+            reservation = self.record_runtime.prepare_replay(selected, metadata, reservation_bytes=sizes)
+        except Exception:
+            self._release_invocations(metadata, state.semantics)
+            raise
+        if reservation is StepReservation.OVERSIZED:
+            self._release_invocations(metadata, state.semantics)
+        return reservation
 
     def _prepare_cached_replay(
         self,
@@ -1508,17 +1541,18 @@ class MegatronAdaptor:
             if result is StepReservation.OVERSIZED:
                 return result
             batch, microbatch = ctx.global_batch_id, ctx.microbatch_id
+            calls = ()
             if allocations:
                 allocator = self.invocation_allocator
                 calls = [dict(allocation, global_batch_id=int(batch), microbatch_id=int(microbatch))
                          for allocation in allocations]
                 if not all(allocator.is_first(**call) for call in calls):
                     return None
-                for call in calls:
-                    allocator.allocate(**call)
             reservation = StepReservation(launcher.submit(template_id, batch, microbatch))
             if reservation is StepReservation.OVERSIZED:
                 return reservation
+            for call in calls:
+                allocator.allocate(**call)
             record_format = runtime._format
             if record_format.count_records and ctx.attempt_id >= 0 and counted_rows:
                 counts = record_format._expected_records
@@ -1572,6 +1606,7 @@ class MegatronAdaptor:
         except Exception:
             for item, descriptor in zip(metadata, descriptors):
                 record_format._discard_encoded(item, descriptor)
+            self._release_invocations(metadata, state.semantics)
             raise
         if reservation is StepReservation.OVERSIZED:
             # Nothing was published for an oversized replay.
@@ -1638,9 +1673,16 @@ class MegatronAdaptor:
             self._record_metadata(ctx, semantic)
             for ctx, semantic in zip(contexts, plan._semantics)
         )
-        return self.record_runtime.prepare_replay(
-            plan.producer_plan, metadata, reservation_bytes=sizes,
-        )
+        try:
+            reservation = self.record_runtime.prepare_replay(
+                plan.producer_plan, metadata, reservation_bytes=sizes,
+            )
+        except Exception:
+            self._release_invocations(metadata, plan._semantics)
+            raise
+        if reservation is StepReservation.OVERSIZED:
+            self._release_invocations(metadata, plan._semantics)
+        return reservation
 
     def _plan_is_oversized(self, plan: ProducerPlan, total_bytes: int) -> bool:
         capacities = self.engine.ring_capacities()
@@ -1805,6 +1847,25 @@ class MegatronAdaptor:
             attempt_id=ctx.attempt_id,
             invocation_id=invocation_id,
         )
+
+    def _release_invocation(self, metadata: MegatronRecordMetadata, output_id: int) -> None:
+        """Take back the invocation id of an output whose descriptor was not
+        scheduled, so a retry of that output gets the same id."""
+        allocator = self.invocation_allocator
+        if allocator is None or metadata.phase != "train":
+            return
+        allocator.release(
+            int(metadata.invocation_id), model_id=metadata.model_id, phase=metadata.phase,
+            global_batch_id=metadata.global_batch_id, attempt_id=metadata.attempt_id,
+            dp_rank=metadata.dp_rank, microbatch_id=metadata.microbatch_id,
+            direction=metadata.direction, output_id=output_id, layer_no=metadata.layer_no,
+            shard_rank=metadata.shard_rank, token_start=metadata.token_start,
+        )
+
+    def _release_invocations(self, metadata, semantics) -> None:
+        # Also covers outputs never encoded; releasing an id twice is harmless.
+        for item, semantic in zip(metadata, semantics):
+            self._release_invocation(item, semantic.output_id)
 
     def _allocate_invocation_id(
         self,

@@ -14,8 +14,7 @@ including helper dependencies, before graph capture. Explicit hook selections ar
 added to these requirements. Analysis functions still run in the separate CPU
 worker; training parameters and capture sampling remain explicit. See the
 [configuration and preview instructions](docs/SIGNALS.md#enable-capture-from-signal-yaml).
-Before resuming a captured run from a checkpoint, delete its stored rows of the
-steps after the checkpoint as described in
+Resume a captured run from a checkpoint under a new model ID, as described in
 [Resume from a checkpoint](docs/SIGNALS.md#resume-from-a-checkpoint).
 
 ## Hook selection by training phase

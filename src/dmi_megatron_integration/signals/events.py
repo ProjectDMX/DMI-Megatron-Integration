@@ -38,12 +38,13 @@ def readiness_query(storage, event, expected_ranks, previous=()):
     process and must be ready; missing metadata keeps the root pending. An
     earlier one must be ready only when it has iteration metadata; without it,
     it is not part of this run (the step before the first step after start or
-    resume) and does not block.
+    resume) and does not block. A referenced step that every rank reports as
+    skipped by the training loop does not block either; it has no rows.
     """
     ranks = tuple(sorted(set(expected_ranks)))
     if not ranks or any(type(rank) is not int or rank < 0 for rank in ranks):
         raise ValueError('Expected producer ranks must be explicitly configured')
-    from ..records.schema import TRAINING_ROW_COORDINATE_COLUMN_NAMES
+    from ..records.schema import SKIPPED_ITERATION_STATUS, TRAINING_ROW_COORDINATE_COLUMN_NAMES
     identity = ', '.join('p.' + quote(name) for name in TRAINING_ROW_COORDINATE_COLUMN_NAMES)
     selects = []
     for suffix in ('', '_scalar_float', '_scalar_int'):
@@ -56,14 +57,14 @@ def readiness_query(storage, event, expected_ranks, previous=()):
         batches = [event.global_batch_id]
         if event.phase == 'train':
             batches += sorted({event.global_batch_id - int(step) for step in previous})
-        params.update(batches=batches, batch_set=tuple(batches))
+        params.update(batches=batches, batch_set=tuple(batches), skipped=SKIPPED_ITERATION_STATUS)
         # All metadata is independent of insertion order. Rows of any status show
         # that an iteration ran in this run; only the advancing attempt is counted.
         sql = f'''WITH m AS (
             SELECT global_batch_id AS batch, producer_rank,
               countDistinctIf(tuple(attempt_id, expected_tensor_count), status=1) AS variants,
               anyIf(attempt_id, status=1) AS selected_attempt, anyIf(expected_tensor_count, status=1) AS expected,
-              countIf(status=1) AS present, count() AS seen,
+              countIf(status=1) AS present, count() AS seen, countIf(status=%(skipped)s) AS skipped,
               maxIf(process_first_training_iteration_id, status=1) AS first_step
             FROM {iteration_table} WHERE model_id=%(run)s AND phase=%(phase)s AND global_batch_id IN %(batch_set)s
             AND eval_index=%(eval)s GROUP BY global_batch_id, producer_rank),
@@ -77,13 +78,14 @@ def readiness_query(storage, event, expected_ranks, previous=()):
           ), keys AS (SELECT arrayJoin(CAST(%(batches)s AS Array(Int64))) AS batch, arrayJoin(%(ranks)s) AS producer_rank),
           per_batch AS (
             SELECT k.batch AS batch, sum(m.seen) AS seen, any(m.selected_attempt) AS attempt_id,
+              toUInt8(min(ifNull(m.skipped,0)>0)) AS skipped,
               toUInt8(min(ifNull(m.present,0)>0 AND m.variants=1 AND ifNull(c.actual,0)=m.expected)
                 AND uniqExact(m.selected_attempt)=1) AS ready
             FROM keys k LEFT JOIN m ON k.batch=m.batch AND k.producer_rank=m.producer_rank
             LEFT JOIN counts c ON k.batch=c.batch AND k.producer_rank=c.producer_rank GROUP BY k.batch),
           root AS (SELECT max(first_step) AS first_step FROM m WHERE batch=%(batch)s)
           SELECT toUInt8(countIf(batch=%(batch)s AND ready=1)=1 AND countIf(batch!=%(batch)s AND ready=0
-               AND (seen>0 OR (root.first_step>0 AND batch>=root.first_step)))=0) AS ready,
+               AND skipped=0 AND (seen>0 OR (root.first_step>0 AND batch>=root.first_step)))=0) AS ready,
              anyIf(attempt_id, batch=%(batch)s) AS attempt_id, toInt64(%(batch)s) AS start, toInt64(%(batch)s)+1 AS end
           FROM per_batch CROSS JOIN root'''
         return sql, params
@@ -93,8 +95,9 @@ def readiness_query(storage, event, expected_ranks, previous=()):
     # of the event select advancing attempts through iteration metadata, so the
     # range must also hold every attempt's metadata: per rank, their unique counts
     # sum to the phase count, as the producer accumulates it, and every batch of
-    # the range has its final (advancing or aborted) attempt, which zero counts
-    # cannot show.
+    # the range has its final (advancing or aborted) attempt or was skipped,
+    # which zero counts cannot show. Initial weight snapshots (attempt -1) are
+    # not scheduled attempts and are not counted.
     sql = f'''WITH m AS (
         SELECT producer_rank, countDistinct(tuple(global_batch_id_start, global_batch_id_end, expected_tensor_count)) AS variants,
           any(expected_tensor_count) AS expected,
@@ -106,7 +109,7 @@ def readiness_query(storage, event, expected_ranks, previous=()):
         SELECT p.producer_rank AS producer_rank, uniqExact(tuple({identity})) AS actual
         FROM payload p INNER JOIN m ON p.producer_rank=m.producer_rank
         WHERE p.model_id=%(run)s AND p.phase=%(phase)s
-        AND p.global_batch_id>=m.start AND p.global_batch_id<m.end
+        AND p.global_batch_id>=m.start AND p.global_batch_id<m.end AND p.attempt_id>=0
         AND p.act_name != 'iteration_attempt_status' GROUP BY p.producer_rank
       ), attempts AS (
         SELECT producer_rank, sum(expected) AS expected, max(variants) AS variants,
