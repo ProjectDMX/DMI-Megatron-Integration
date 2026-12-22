@@ -1319,18 +1319,22 @@ class MegatronAdaptor:
         finally:
             log, self._invocation_log = self._invocation_log, None
         descriptor = runtime._encode_submission(metadata, entry)
-        items = runtime._reservation_items((entry,), (reservation_bytes,))
-        _, common, rows, _ = descriptor
-        if (all(invocation_id == 0 for _, invocation_id in log) and rows
-                and common[4] == batch and common[6] == microbatch):
-            self._limit_templates()
-            template_id = launcher.add_template(
-                items, (descriptor,), transport._compiled_record_schema, 4, 6)
-            counted_rows = (len(rows) if metadata.act_name != "iteration_attempt_status" else 0)
-            self._emit_templates[key] = (semantics, template_id, counted_rows,
-                                         tuple(allocation for allocation, _ in log))
-        reservation = StepReservation(runtime._combined_submit(
-            items, (descriptor,), submit_oversized=True))
+        try:
+            items = runtime._reservation_items((entry,), (reservation_bytes,))
+            _, common, rows, _ = descriptor
+            if (all(invocation_id == 0 for _, invocation_id in log) and rows
+                    and common[4] == batch and common[6] == microbatch):
+                self._limit_templates()
+                template_id = launcher.add_template(
+                    items, (descriptor,), transport._compiled_record_schema, 4, 6)
+                counted_rows = (len(rows) if metadata.act_name != "iteration_attempt_status" else 0)
+                self._emit_templates[key] = (semantics, template_id, counted_rows,
+                                             tuple(allocation for allocation, _ in log))
+            reservation = StepReservation(runtime._combined_submit(
+                items, (descriptor,), submit_oversized=True))
+        except Exception:
+            runtime._format._discard_encoded(metadata, descriptor)
+            raise
         if reservation is StepReservation.OVERSIZED:
             transport.submit_record_cpu_direct(output, entry)
         return reservation
@@ -1512,12 +1516,15 @@ class MegatronAdaptor:
                     return None
                 for call in calls:
                     allocator.allocate(**call)
+            reservation = StepReservation(launcher.submit(template_id, batch, microbatch))
+            if reservation is StepReservation.OVERSIZED:
+                return reservation
             record_format = runtime._format
             if record_format.count_records and ctx.attempt_id >= 0 and counted_rows:
                 counts = record_format._expected_records
                 count_key = (ctx.phase, batch, ctx.attempt_id)
                 counts[count_key] = counts.get(count_key, 0) + counted_rows
-            return StepReservation(launcher.submit(template_id, batch, microbatch))
+            return reservation
         # Miss: the general path's steps in its order (selection, sizing,
         # capacity check, metadata, encoding, reservation items, submit). The
         # template is registered before the submit, and only when every
@@ -1539,24 +1546,38 @@ class MegatronAdaptor:
             metadata = tuple(self._record_metadata(ctx, item) for item in state.semantics)
         finally:
             log, self._invocation_log = self._invocation_log, None
-        descriptors = tuple(runtime._encode_submission(item, entry)
-                            for item, entry in zip(metadata, selected.entries))
-        items = runtime._reservation_items(selected.entries, sizes)
-        batch, microbatch = ctx.global_batch_id, ctx.microbatch_id
-        if all(invocation_id == 0 for _, invocation_id in log) and all(
-            rows and common[4] == batch and common[6] == microbatch
-            for _, common, rows, _ in descriptors
-        ):
-            self._limit_templates()
-            template_id = launcher.add_template(
-                items, descriptors, transport._compiled_record_schema, 4, 6)
-            counted_rows = sum(
-                len(rows) for (_, _, rows, _), item in zip(descriptors, metadata)
-                if item.act_name != "iteration_attempt_status")
-            self._remember_replay_template(
-                key, (plan, StepReservation.RESERVED, template_id, counted_rows,
-                      tuple(allocation for allocation, _ in log)))
-        return StepReservation(runtime._combined_submit(items, descriptors, submit_oversized=False))
+        record_format = runtime._format
+        descriptors = []
+        try:
+            for item, entry in zip(metadata, selected.entries):
+                descriptors.append(runtime._encode_submission(item, entry))
+            descriptors = tuple(descriptors)
+            items = runtime._reservation_items(selected.entries, sizes)
+            batch, microbatch = ctx.global_batch_id, ctx.microbatch_id
+            if all(invocation_id == 0 for _, invocation_id in log) and all(
+                rows and common[4] == batch and common[6] == microbatch
+                for _, common, rows, _ in descriptors
+            ):
+                self._limit_templates()
+                template_id = launcher.add_template(
+                    items, descriptors, transport._compiled_record_schema, 4, 6)
+                counted_rows = sum(
+                    len(rows) for (_, _, rows, _), item in zip(descriptors, metadata)
+                    if item.act_name != "iteration_attempt_status")
+                self._remember_replay_template(
+                    key, (plan, StepReservation.RESERVED, template_id, counted_rows,
+                          tuple(allocation for allocation, _ in log)))
+            reservation = StepReservation(
+                runtime._combined_submit(items, descriptors, submit_oversized=False))
+        except Exception:
+            for item, descriptor in zip(metadata, descriptors):
+                record_format._discard_encoded(item, descriptor)
+            raise
+        if reservation is StepReservation.OVERSIZED:
+            # Nothing was published for an oversized replay.
+            for item, descriptor in zip(metadata, descriptors):
+                record_format._discard_encoded(item, descriptor)
+        return reservation
 
     def _remember_replay_template(self, key: tuple, value: tuple) -> None:
         self._limit_templates()
