@@ -2421,6 +2421,26 @@ def test_invocation_allocator_sequences_each_producer_key_and_resets_per_attempt
     allocator.end_attempt(attempt_id=1)
 
 
+def test_invocation_allocator_release_takes_back_only_the_latest_id():
+    allocator = InvocationIdAllocator()
+    allocator.begin_attempt(model_id="train-run", phase="train", global_batch_id=7, attempt_id=0)
+    key = {"model_id": "train-run", "phase": "train", "global_batch_id": 7, "attempt_id": 0,
+           "dp_rank": 0, "microbatch_id": 1, "direction": "fwd",
+           "output_id": FIRST_RECORD_OUTPUT_ID, "layer_no": 3, "shard_rank": 0, "token_start": 0}
+    assert _allocate_invocation(allocator) == 0
+    assert _allocate_invocation(allocator) == 1
+    allocator.release(0, **key)  # Not the latest id of its key.
+    allocator.release(1, **key)
+    allocator.release(1, **key)  # A second release changes nothing.
+    assert _allocate_invocation(allocator) == 1
+    allocator.release(1, **key)
+    allocator.release(0, **key)
+    assert allocator.is_first(**key, record_type=RecordType.PER_SAMPLE)
+    allocator.release(0, **dict(key, global_batch_id=8))  # Another attempt: nothing to take back.
+    allocator.end_attempt(attempt_id=0)
+    allocator.release(0, **key)  # No active attempt: nothing to take back.
+
+
 def test_invocation_allocator_rejects_lifecycle_and_outer_coordinate_mismatches():
     allocator = InvocationIdAllocator()
     with pytest.raises(RuntimeError, match="does not match the active attempt"):

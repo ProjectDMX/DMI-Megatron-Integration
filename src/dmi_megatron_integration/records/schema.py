@@ -11,6 +11,9 @@ from dmi.api.v1 import (
 
 
 TRAINING_SCHEMA_VERSION = 3
+# Iteration metadata status of a train step that the training loop skipped
+# (1 advances, 0 retries, -1 aborts).
+SKIPPED_ITERATION_STATUS = 2
 TRAINING_PRIMARY_KEY_COLUMN_NAMES = (
     "model_id",
     "act_name",
@@ -171,6 +174,7 @@ __all__ = [
     "EVALUATION_BOUNDARY_LAYOUT_NAME",
     "SCALAR_FLOAT_LAYOUT_NAME",
     "SCALAR_INT_LAYOUT_NAME",
+    "SKIPPED_ITERATION_STATUS",
     "TENSOR_LAYOUT_NAME",
     "TRAINING_PRIMARY_KEY_COLUMN_NAMES",
     "TRAINING_PROVENANCE_COLUMN_NAMES",

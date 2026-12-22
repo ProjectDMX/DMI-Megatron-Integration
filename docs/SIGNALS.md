@@ -123,7 +123,9 @@ See [`examples/signals/monitoring.yaml`](../examples/signals/monitoring.yaml) an
   root's first step on ran in the same process: the root waits for its metadata
   however late it arrives. An earlier iteration (the one before the first step
   after start or resume) blocks only when it has iteration metadata in the run;
-  without metadata it reads no rows.
+  without metadata it reads no rows. An iteration that the training loop
+  skipped (`--iterations-to-skip`) has no rows: it does not block and reads no
+  rows.
 - `params` is an optional mapping passed to the transform as keyword arguments
   after the positional inputs. Without `params` the transform receives only its
   inputs.
@@ -237,9 +239,11 @@ Every rank publishes one iteration metadata entry per attempt with the columns
 `model_id`, `phase`, `global_batch_id`, `training_iteration_id`, `eval_index`,
 `producer_rank`, `attempt_id`, `status`, `weights_updated`,
 `expected_tensor_count` and `process_first_training_iteration_id`. `status=1`
-advances, `0` retries, `-1` aborts; `weights_updated` separately records optimizer
-success. `process_first_training_iteration_id` is the first train step the
-process began after start or checkpoint load (`1` on a fresh start, the
+advances, `0` retries, `-1` aborts, and `2` marks a train step that the training
+loop skipped (`--iterations-to-skip`; attempt zero, no expected rows);
+`weights_updated` separately records optimizer success.
+`process_first_training_iteration_id` is the first train step the process began
+after start or checkpoint load (`1` on a fresh start, the
 checkpoint iteration plus one after a resume), on train and evaluation rows
 alike; it is `-1` on rows written before the process began a train step.
 Validation emits attempt zero with no weight update. Counts are taken
@@ -256,8 +260,9 @@ only duplicate insertion of the same identity is deduplicated. A late earlier
 batch therefore prevents phase readiness even when the final batch is stored.
 Each rank's iteration metadata for the range must also be stored: the counts of
 its attempts must add up to the phase count, and every batch of the range must
-have its final attempt, advancing or aborted, including batches that expect no
-rows. `scope.event: current` reads select advancing attempts through that
+have its final attempt, advancing or aborted, or be skipped, including batches
+that expect no rows. Initial/resume weight snapshots (attempt -1) are not
+counted. `scope.event: current` reads select advancing attempts through that
 metadata.
 A rank without metadata is not ready under either `join_use_nulls` setting.
 Training publishes metadata asynchronously and does not poll the database.
@@ -270,56 +275,18 @@ This also applies to iteration metadata tables without
 
 ## Resume from a checkpoint
 
-DMI does not invalidate stored rows. Rows written by a stopped process stay,
-and resuming from checkpoint iteration `C` reruns train steps `C+1` through the
-step where it stopped. Readiness requires each step's rows to come from one
-process, so before resuming, delete the run's rows of **every** step after `C`,
-not only the last one. Stop the Signal worker and wait until the training
-processes have exited first. Then run, with your base table in place of
-`dmi_training_tensors`:
+Resume a captured run under a **new model ID** (`--dmi-model-id`), and run its
+Signal worker with that ID as `--run-id`. DMI does not invalidate stored rows: a
+process that stopped after checkpoint iteration `C` can leave rows of steps
+after `C`, including partly written evaluation batches, and a resumed process
+numbers its validation and test batches from 1 again. Under the same ID these
+rows would mix with the rerun's. The rows of the old ID stay as they are and
+are not read by the new run's Signals. The new run's first train step is `C+1`:
+a `previous` read of step `C` or earlier reads no rows and does not wait.
+`cache: once` results are keyed by run ID, so the new run computes them again.
 
-```sql
--- Payload rows. Validation and test rows are found through the iteration
--- metadata, so they are deleted before it.
-DELETE FROM dmi_training_tensors WHERE model_id = {run:String} AND (
-    (phase = 'train' AND global_batch_id > {checkpoint:Int64})
-    OR (phase, global_batch_id) IN (
-        SELECT phase, global_batch_id FROM dmi_training_tensors_iteration_metadata
-        WHERE model_id = {run:String} AND phase != 'train'
-        AND training_iteration_id > {checkpoint:Int64}));
-DELETE FROM dmi_training_tensors_scalar_float WHERE model_id = {run:String} AND (
-    (phase = 'train' AND global_batch_id > {checkpoint:Int64})
-    OR (phase, global_batch_id) IN (
-        SELECT phase, global_batch_id FROM dmi_training_tensors_iteration_metadata
-        WHERE model_id = {run:String} AND phase != 'train'
-        AND training_iteration_id > {checkpoint:Int64}));
-DELETE FROM dmi_training_tensors_scalar_int WHERE model_id = {run:String} AND (
-    (phase = 'train' AND global_batch_id > {checkpoint:Int64})
-    OR (phase, global_batch_id) IN (
-        SELECT phase, global_batch_id FROM dmi_training_tensors_iteration_metadata
-        WHERE model_id = {run:String} AND phase != 'train'
-        AND training_iteration_id > {checkpoint:Int64}));
--- Lifecycle metadata.
-DELETE FROM dmi_training_tensors_iteration_metadata
-WHERE model_id = {run:String} AND training_iteration_id > {checkpoint:Int64};
-DELETE FROM dmi_training_tensors_phase_metadata
-WHERE model_id = {run:String} AND training_iteration_id > {checkpoint:Int64};
-DELETE FROM dmi_training_tensors_eval_phase_boundary
-WHERE model_id = {run:String} AND training_iteration_id > {checkpoint:Int64};
--- Signal completion of events after the checkpoint.
-DELETE FROM dmi_training_tensors_signal_complete
-WHERE run_id = {run:String} AND training_iteration > {checkpoint:Int64};
-```
-
-For example, save it as `resume_cleanup.sql` and run:
-
-```bash
-clickhouse-client --database default --param_run=RUN --param_checkpoint=C < resume_cleanup.sql
-```
-
-Also delete each persisted Signal output's rows of events after `C`, selected
-by that Signal's own key columns. The worker then computes those events again
-from the rerun steps.
+Exact resume (`--dmi-exact-resume`) already requires a child run ID and model ID
+that do not appear in the parent's lineage.
 
 ## Reconstruction
 
@@ -430,7 +397,8 @@ The root Signal guarantees input readiness; the helper does not persist another
 copy of the tensors. Missing ranks/byte ranges and conflicting duplicates fail.
 
 Weight snapshots are captured **before** the optimizer update, after the final
-forward/backward attempt. Skipped updates still have a snapshot. Initial/resume
+forward/backward attempt. Skipped optimizer updates still have a snapshot; a
+step skipped by `--iterations-to-skip` has none. Initial/resume
 snapshots use attempt ID -1, separate from training attempt snapshots.
 The initial/resume snapshot (`global_batch_id` = the loaded iteration, attempt -1)
 holds the same weights as the next iteration's snapshot, because each

@@ -205,3 +205,30 @@ def test_non_exact_resume_starts_at_the_first_train_step_begun():
     _train_segment(runtime, 5, 6)
     runtime.seal_current_phase()
     assert _first_steps(rows) == [('train', 5, 5), ('train', 6, 5)]
+
+
+def test_skipped_step_publishes_metadata_and_extends_its_phase():
+    runtime, rows = runtime_with_records()
+    runtime.enter_phase('train', training_iteration_id_start=1, global_batch_id_start=1)
+    runtime.skip_iteration(1)  # Skipped right after start: also the first step of the process.
+    _train_segment_steps(runtime, 2, 2)
+    runtime.skip_iteration(3)
+    state = runtime.exact_resume_state_dict(checkpoint_iteration=3)  # A checkpoint after a skipped step.
+    assert state['next_training_global_batch_id'] == 4
+    runtime.seal_current_phase()
+    attempts = [r for layout, r, _ in rows if layout == 'iteration_metadata']
+    # (batch, attempt, status, weights_updated, expected rows, first step)
+    assert [(r[2], r[6], r[7], r[8], r[9], r[10]) for r in attempts] == [
+        (1, 0, 2, 0, 0, 1), (2, 0, 1, 0, 0, 1), (3, 0, 2, 0, 0, 1)]
+    assert all(r[5] == 5 for r in attempts)
+    exits = [(r[2], r[6], r[7], r[8]) for layout, r, _ in rows
+             if layout == 'phase_metadata' and r[5] == 'exit']
+    assert exits == [(3, 1, 4, 0)]
+
+
+def _train_segment_steps(runtime, first, last):
+    for iteration in range(first, last + 1):
+        runtime.begin_logical_iteration(iteration)
+        runtime.begin_attempt(0)
+        runtime.finish_attempt(1)
+        runtime.finish_logical_iteration()

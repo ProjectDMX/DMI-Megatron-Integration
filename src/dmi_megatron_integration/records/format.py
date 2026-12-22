@@ -99,6 +99,10 @@ class MegatronRecordFormat:
         self.producer_rank = int(producer_rank)
         self._expected_records = {}
         self.count_records = False
+        # Set by the adaptor while it allocates invocation ids: called as
+        # (metadata, output_id) for an output whose descriptor was not
+        # scheduled (encoding failed or the runtime refused it).
+        self.release_invocation = None
         self._schema = build_training_schema(
             base_table,
             index_granularity=index_granularity,
@@ -117,7 +121,11 @@ class MegatronRecordFormat:
             raise TypeError("metadata must be MegatronRecordMetadata")
         if not isinstance(entry, ProducerPlanEntry):
             raise TypeError("entry must be ProducerPlanEntry")
-        rows = self._rows(metadata, entry)
+        try:
+            rows = self._rows(metadata, entry)
+        except Exception:
+            self._release_unscheduled(metadata, entry.output_id)
+            raise
         if self.count_records and metadata.attempt_id >= 0 and metadata.act_name != "iteration_attempt_status":
             key = (metadata.phase, metadata.global_batch_id, metadata.attempt_id)
             self._expected_records[key] = self._expected_records.get(key, 0) + len(rows)
@@ -140,8 +148,12 @@ class MegatronRecordFormat:
                 raise TypeError("metadata must be MegatronRecordMetadata")
             if not isinstance(entry, ProducerPlanEntry):
                 raise TypeError("entry must be ProducerPlanEntry")
-            rows = self._row_specs(metadata, entry)
-            common = self._common_coordinates(metadata) if rows else (None,) * 12
+            try:
+                rows = self._row_specs(metadata, entry)
+                common = self._common_coordinates(metadata) if rows else (None,) * 12
+            except Exception:
+                self._release_unscheduled(metadata, entry.output_id)
+                raise
             if self.count_records and metadata.attempt_id >= 0 and metadata.act_name != "iteration_attempt_status":
                 key = (metadata.phase, metadata.global_batch_id, metadata.attempt_id)
                 self._expected_records[key] = self._expected_records.get(key, 0) + len(rows)
@@ -161,8 +173,12 @@ class MegatronRecordFormat:
         return None
 
     def _discard_encoded(self, metadata, descriptor):
-        """Take back the rows counted for a descriptor that was not scheduled."""
+        """Take back the rows counted for a descriptor that was not scheduled,
+        and its invocation id."""
 
+        self._release_unscheduled(
+            metadata,
+            descriptor.output_id if isinstance(descriptor, RecordDescriptor) else descriptor[3])
         key = self._count_key(metadata)
         if key is None:
             return
@@ -172,6 +188,11 @@ class MegatronRecordFormat:
             self._expected_records[key] = remaining
         else:
             self._expected_records.pop(key, None)
+
+    def _release_unscheduled(self, metadata, output_id):
+        release = self.release_invocation
+        if release is not None:
+            release(metadata, output_id)
 
     def _rows(self, metadata, entry):
         # The reference/custom path uses the same splitting arithmetic, but

@@ -4710,3 +4710,69 @@ def test_real_megatron_training_router_and_loss_summary_exact_clickhouse_rows(
 def test_real_megatron_layer_filtered_qk_weights(tmp_path, pp_size, tp_size):
     test_real_megatron_qk_weights_once_per_state_with_recompute(
         tmp_path, pp_size, tp_size, layer_indices=(1,))
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Real Megatron training E2E needs CUDA")
+def test_real_megatron_skipped_iteration_completes_signal_readiness(tmp_path):
+    """A step skipped by --iterations-to-skip completes its phase and does not
+    hold back a later step's previous-iteration read."""
+
+    if _available_cuda_devices() < 1:
+        pytest.skip("skipped-iteration E2E requires one CUDA device")
+    from dmi_megatron_integration.signals.events import Event, EventPoller
+    from dmi_megatron_integration.signals.storage import ClickHouseStorage
+
+    client = _clickhouse_client_or_skip()
+    database = os.environ.get("DMX_DB_DATABASE", "default")
+    table = f"dmi_megatron_skip_e2e_{uuid.uuid4().hex}"
+    model_id = f"megatron-skip-e2e-{uuid.uuid4().hex}"
+    log_path = tmp_path / "megatron_real_training_skipped_iteration.log"
+    client.execute(f"CREATE DATABASE IF NOT EXISTS `{database}`")
+    _create_training_table(client, database=database, table=table)
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = f"{ROOT}:{MEGATRON_ROOT}:{env.get('PYTHONPATH', '')}"
+    env["DMI_ENABLE"] = "1"
+    env.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "1")
+    if "DMI_REAL_E2E_CUDA_VISIBLE_DEVICES" in env:
+        env["CUDA_VISIBLE_DEVICES"] = env["DMI_REAL_E2E_CUDA_VISIBLE_DEVICES"]
+    cmd = _tiny_megatron_router_summary_cmd(
+        model_id=model_id,
+        train_iters=3,
+        micro_batch_size=1,
+        global_batch_size=1,
+        database=database,
+        table=table,
+        extra_args=["--dmi-hook-selection", "router-summary", "--iterations-to-skip", "2"],
+    )
+    try:
+        _run_megatron_cmd(cmd, env=env, log_path=log_path)
+        metadata_table = f"{table}_iteration_metadata"
+        _wait_for_exact_model_rows(
+            client, database=database, table=metadata_table, model_id=model_id, expected=3)
+        rows = client.execute(
+            f"SELECT global_batch_id, attempt_id, status, expected_tensor_count "
+            f"FROM `{database}`.`{metadata_table}` WHERE model_id = %(model)s "
+            f"ORDER BY global_batch_id",
+            {"model": model_id},
+        )
+        assert [row[:3] for row in rows] == [(1, 0, 1), (2, 0, 2), (3, 0, 1)]
+        assert rows[1][3] == 0 and rows[0][3] == rows[2][3] > 0
+
+        storage = ClickHouseStorage(client, database=database, base_table=table, num_layers=2)
+        poller = EventPoller(storage, run_id=model_id, expected_ranks=[0])
+        phase = Event(model_id, "phase_end", "train", 3)
+        deadline = time.time() + float(os.environ.get("DMI_REAL_E2E_CLICKHOUSE_TIMEOUT_S", "20"))
+        while poller.ready(phase) is None and time.time() < deadline:
+            time.sleep(0.2)
+        ready = poller.ready(phase)
+        assert ready is not None and (ready.start, ready.end) == (1, 4)
+        assert poller.ready(Event(model_id, "iteration_end", "train", 3, 3), frozenset({1})) is not None
+        assert sorted(e.global_batch_id for e in poller.candidates()
+                      if e.event == "iteration_end") == [1, 3]
+    finally:
+        for suffix in ("", "_scalar_float", "_scalar_int", "_iteration_metadata",
+                       "_phase_metadata", "_eval_phase_boundary"):
+            client.execute(f"DROP TABLE IF EXISTS `{database}`.`{table}{suffix}`")
+        client.disconnect()
