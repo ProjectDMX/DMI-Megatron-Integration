@@ -649,8 +649,8 @@ def test_megatron_file_sink_rejects_invalid_eval_boundary(tmp_path):
 
 
 @pytest.mark.parametrize("layout,values,cell_types", [
-    ("iteration_metadata", ("model-a", "train", 1, 1, 0, 1, 0, 1, 1, 3),
-     ("string", "string", "int64", "int64", "int32", "int32", "int32", "int32", "int32", "int64")),
+    ("iteration_metadata", ("model-a", "train", 1, 1, 0, 1, 0, 1, 1, 3, 1),
+     ("string", "string", "int64", "int64", "int32", "int32", "int32", "int32", "int32", "int64", "int64")),
     ("phase_metadata", ("model-a", "valid", 1, 0, 1, "exit", 1, 3, 4),
      ("string", "string", "int64", "int32", "int32", "string", "int64", "int64", "int64")),
     ("topology_manifest", ("model-a", "{}"), ("string", "string")),

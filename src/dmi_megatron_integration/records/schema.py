@@ -125,6 +125,7 @@ def build_training_schema(
         ("eval_index", RecordCellType.INT32), ("producer_rank", RecordCellType.INT32),
         ("attempt_id", RecordCellType.INT32), ("status", RecordCellType.INT32),
         ("weights_updated", RecordCellType.INT32), ("expected_tensor_count", RecordCellType.INT64),
+        ("process_first_training_iteration_id", RecordCellType.INT64),
     )
     phase_columns = (
         ("model_id", RecordCellType.STRING), ("phase", RecordCellType.STRING),

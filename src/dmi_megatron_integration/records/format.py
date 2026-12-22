@@ -152,6 +152,27 @@ class MegatronRecordFormat:
     def take_expected_count(self, phase: str, batch: int, attempt: int) -> int:
         return self._expected_records.pop((phase, batch, attempt), 0)
 
+    def _count_key(self, metadata):
+        """The key under which encode() and the native encoder count ``metadata``'s
+        rows, or None when they do not count them. Keep in step with both."""
+
+        if self.count_records and metadata.attempt_id >= 0 and metadata.act_name != "iteration_attempt_status":
+            return (metadata.phase, metadata.global_batch_id, metadata.attempt_id)
+        return None
+
+    def _discard_encoded(self, metadata, descriptor):
+        """Take back the rows counted for a descriptor that was not scheduled."""
+
+        key = self._count_key(metadata)
+        if key is None:
+            return
+        rows = descriptor.rows if isinstance(descriptor, RecordDescriptor) else descriptor[2]
+        remaining = self._expected_records.get(key, 0) - len(rows)
+        if remaining > 0:
+            self._expected_records[key] = remaining
+        else:
+            self._expected_records.pop(key, None)
+
     def _rows(self, metadata, entry):
         # The reference/custom path uses the same splitting arithmetic, but
         # materializes the public Python descriptor objects as before.

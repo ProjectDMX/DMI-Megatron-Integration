@@ -87,7 +87,7 @@ def test_graph_capture_does_not_count_dry_runs_and_restores_live_counting():
     record(runtime.record_format,'train',1,0)
     runtime.finish_attempt(1,weights_updated=True)
     meta=[row for layout,row,_ in rows if layout=='iteration_metadata'][0]
-    assert meta[8:]==(1,2)
+    assert meta[8:]==(1,2,1)
 
 
 def test_incomplete_attempt_cannot_publish_phase_complete_marker():
@@ -166,3 +166,42 @@ def test_empty_train_segment_writes_no_train_exit_row():
     exits = [(r[2], r[6], r[7]) for layout, r, _ in rows
              if layout == 'phase_metadata' and r[5] == 'exit' and r[1] == 'train']
     assert exits == [(2, 1, 3)]
+
+
+def _first_steps(rows):
+    return [(r[1], r[2], r[10]) for layout, r, _ in rows if layout == 'iteration_metadata']
+
+
+def test_iteration_metadata_carries_the_first_train_step_of_the_process():
+    runtime, rows = runtime_with_records()
+    _eval_pass(runtime, 'valid', 1, 1)  # Evaluation before any train step.
+    _train_segment(runtime, 1, 2)
+    _eval_pass(runtime, 'valid', 2, 2)
+    _train_segment(runtime, 3, 3)
+    runtime.seal_current_phase()
+    assert _first_steps(rows) == [('valid', 1, -1), ('train', 1, 1), ('train', 2, 1),
+                                  ('valid', 2, 1), ('train', 3, 1)]
+    meta = [r for layout, r, _ in rows if layout == 'iteration_metadata'][0]
+    types = [t for layout, _, t in rows if layout == 'iteration_metadata'][0]
+    assert len(meta) == len(types) == len(runtime.record_format.schema.layout('iteration_metadata').columns)
+    assert types[-1] == 'int64'
+
+
+def test_exact_resume_restarts_the_first_train_step_after_the_checkpoint():
+    runtime, rows = runtime_with_records()
+    _train_segment(runtime, 1, 2)
+    state = runtime.exact_resume_state_dict(checkpoint_iteration=2)
+    runtime.seal_current_phase()
+    rows.clear()
+    runtime.load_exact_resume_state_dict(state, checkpoint_iteration=2)
+    _eval_pass(runtime, 'valid', 2, state['next_validation_global_batch_id'])
+    _train_segment(runtime, 3, 4)
+    runtime.seal_current_phase()
+    assert _first_steps(rows) == [('valid', 1, -1), ('train', 3, 3), ('train', 4, 3)]
+
+
+def test_non_exact_resume_starts_at_the_first_train_step_begun():
+    runtime, rows = runtime_with_records()
+    _train_segment(runtime, 5, 6)
+    runtime.seal_current_phase()
+    assert _first_steps(rows) == [('train', 5, 5), ('train', 6, 5)]

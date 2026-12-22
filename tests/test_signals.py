@@ -150,20 +150,20 @@ def capture_tables(storage):
     coords=[(n,'String' if n in strings else 'Int64') for n in TRAINING_ROW_COORDINATE_COLUMN_NAMES]+[('producer_rank','Int32')]
     for suffix,values in [('',[('dtype','String'),('shape','Array(Int64)'),('bytes','String')]),('_scalar_float',[('value','Float64')]),('_scalar_int',[('value','Int64')])]:
         storage.create('raw'+suffix,coords+values)
-    storage.create('raw_iteration_metadata',[('model_id','String'),('phase','String'),('global_batch_id','Int64'),('training_iteration_id','Int64'),('eval_index','Int32'),('producer_rank','Int32'),('attempt_id','Int32'),('status','Int32'),('weights_updated','Int32'),('expected_tensor_count','Int64')])
+    storage.create('raw_iteration_metadata',[('model_id','String'),('phase','String'),('global_batch_id','Int64'),('training_iteration_id','Int64'),('eval_index','Int32'),('producer_rank','Int32'),('attempt_id','Int32'),('status','Int32'),('weights_updated','Int32'),('expected_tensor_count','Int64'),('process_first_training_iteration_id','Int64')])
     storage.create('raw_phase_metadata',[('model_id','String'),('phase','String'),('training_iteration_id','Int64'),('eval_index','Int32'),('producer_rank','Int32'),('boundary_type','String'),('global_batch_id_start','Int64'),('global_batch_id_end','Int64'),('expected_tensor_count','Int64')])
     return coords
 
 
-def payload(storage,coords,rank,attempt,batch=1,phase='train',invocation=0):
+def payload(storage,coords,rank,attempt,batch=1,phase='train',invocation=0,data=b'\x00\x00\x00\x00',model='r'):
     row={n:0 for n,_ in coords}
-    row.update(model_id='r',act_name='x',phase=phase,direction='fwd',global_batch_id=batch,producer_rank=rank,attempt_id=attempt,invocation_id=invocation,dtype='torch.float32',shape=[1],bytes=b'\x00\x00\x00\x00')
+    row.update(model_id=model,act_name='x',phase=phase,direction='fwd',global_batch_id=batch,producer_rank=rank,attempt_id=attempt,invocation_id=invocation,dtype='torch.float32',shape=[1],bytes=data)
     storage._insert('raw',[row],coords+[('dtype','String'),('shape','Array(Int64)'),('bytes','String')])
 
 
-def iteration_meta(storage,rank,attempt,count,status=1,batch=1,phase='train'):
+def iteration_meta(storage,rank,attempt,count,status=1,batch=1,phase='train',first=1):
     columns=storage.schema('raw_iteration_metadata')
-    values=('r',phase,batch,600000,0,rank,attempt,status,0,count)
+    values=('r',phase,batch,600000,0,rank,attempt,status,0,count,first)
     storage._insert('raw_iteration_metadata',[dict(zip([n for n,_ in columns],values))],columns)
 
 
@@ -218,7 +218,7 @@ def test_capture_history_cutoff_uses_training_iteration_not_validation_batch(sto
     for batch, training in [(101,5),(102,6),(103,7)]:
         payload(storage,coords,0,0,batch=batch,phase='valid')
         columns=storage.schema('raw_iteration_metadata')
-        values=('r','valid',batch,training,0,0,0,1,0,1)
+        values=('r','valid',batch,training,0,0,0,1,0,1,1)
         storage._insert('raw_iteration_metadata',[dict(zip([n for n,_ in columns],values))],columns)
     result=storage.read({'from':{'table':'raw'},'select':['*'],'scope':{'phase':'valid','training_iteration':{'through':6}}},Event('r','validation_end','valid',9),{})
     assert sorted(r.global_batch_id for r in result)==[101,102]
@@ -273,7 +273,7 @@ def test_native_sink_metadata_to_worker_readiness(storage):
     try:
         engine.start()
         assert engine.wait_until_ready(10.0)
-        engine.submit_record('iteration_metadata',('r','train',1,1,0,0,0,1,1,1),('string','string','int64','int64','int32','int32','int32','int32','int32','int64'),nbytes=56)
+        engine.submit_record('iteration_metadata',('r','train',1,1,0,0,0,1,1,1,1),('string','string','int64','int64','int32','int32','int32','int32','int32','int64','int64'),nbytes=64)
         assert engine.flush_and_wait(10.0)
         poller=EventPoller(storage,run_id='r',expected_ranks=[0])
         event=Event('r','iteration_end','train',1,1)
@@ -318,11 +318,11 @@ def test_final_validation_after_last_in_loop_validation_is_its_own_event(storage
     from dmi_megatron_integration.schedule_runtime import MegatronScheduleRuntime
     from tests.test_megatron_schedule_runtime import FakePropagator
     capture_tables(storage)
-    columns = storage.schema('raw_phase_metadata')
 
     def submit(layout, row, _types, **_kwargs):
-        if layout == 'phase_metadata':
-            storage._insert('raw_phase_metadata', [dict(zip([n for n, _ in columns], row))], columns)
+        if layout in ('phase_metadata', 'iteration_metadata'):
+            columns = storage.schema('raw_' + layout)
+            storage._insert('raw_' + layout, [dict(zip([n for n, _ in columns], row))], columns)
 
     runtime = MegatronScheduleRuntime(FakePropagator(), host_engine=SimpleNamespace(submit_record=submit))
     runtime.record_format = MegatronRecordFormat('raw', producer_rank=0)
@@ -668,8 +668,11 @@ def test_config_rejects_previous_with_current_event():
         parse_config({'signals': [document]})
 
 
-def _train_iteration(storage, coords, batch, attempts):
-    """Seed payload rows and iteration metadata; the last attempt advances."""
+def _train_iteration(storage, coords, batch, attempts, first=1):
+    """Seed payload rows and iteration metadata; the last attempt advances.
+
+    ``first`` is the first train step of the process that ran ``batch``.
+    """
     columns = storage.schema('raw_iteration_metadata')
     names = [n for n, _ in columns]
     for attempt in attempts:
@@ -678,7 +681,7 @@ def _train_iteration(storage, coords, batch, attempts):
         if attempt < 0:
             continue
         status = 1 if attempt == attempts[-1] else 0
-        values = ('r', 'train', batch, batch, 0, 0, attempt, status, 0, 1)
+        values = ('r', 'train', batch, batch, 0, 0, attempt, status, 0, 1, first)
         storage._insert('raw_iteration_metadata', [dict(zip(names, values))], columns)
 
 
@@ -771,7 +774,7 @@ def test_previous_scope_allows_an_absent_predecessor(storage):
     coords = capture_tables(storage)
     worker, poller = _previous_worker(storage)
     _train_iteration(storage, coords, 4, [-1])  # Initial snapshot only: no iteration 4 in this run.
-    _train_iteration(storage, coords, 5, [0])
+    _train_iteration(storage, coords, 5, [0], first=5)  # First step after resuming from 4.
     assert [e.global_batch_id for _, e in worker.poll_once(poller)] == [5]
     assert storage.client.execute('SELECT current, previous FROM ' + storage.table('pair_out')) == [(1, 0)]
 
@@ -796,3 +799,246 @@ def test_joins_filter_each_input_before_joining(storage, kind, expected):
     assert sorted((r.a_id, r.b_id) for r in storage.read(query, event, {})) == expected
     query['where'] = {'b.id': 0}  # Explicit predicates apply to the joined rows.
     assert sorted((r.a_id, r.b_id) for r in storage.read(query, event, {})) == [x for x in expected if x[1] == 0]
+
+
+def _metadata_row(storage, *, phase, batch, training, rank=0, attempt=0, status=1, count=1, first=1,
+                  eval_index=0, model='r'):
+    columns = storage.schema('raw_iteration_metadata')
+    values = (model, phase, batch, training, eval_index, rank, attempt, status, 0, count, first)
+    storage._insert('raw_iteration_metadata', [dict(zip([n for n, _ in columns], values))], columns)
+
+
+def _phase_row(storage, *, phase, training, boundary, start, end, count=0, rank=0, eval_index=0):
+    columns = storage.schema('raw_phase_metadata')
+    values = ('r', phase, training, eval_index, rank, boundary, start, end, count)
+    storage._insert('raw_phase_metadata', [dict(zip([n for n, _ in columns], values))], columns)
+
+
+def test_previous_scope_waits_for_late_metadata_of_an_in_run_predecessor(storage):
+    coords = capture_tables(storage)
+    worker, poller = _previous_worker(storage)
+    payload(storage, coords, 0, 0, batch=1, phase='train')  # Iteration 1 ran; its metadata is late.
+    _train_iteration(storage, coords, 2, [0])
+    assert worker.poll_once(poller) == []
+    _metadata_row(storage, phase='train', batch=1, training=1)
+    assert sorted(e.global_batch_id for _, e in worker.poll_once(poller)) == [1, 2]
+    rows = storage.client.execute('SELECT current, previous FROM ' + storage.table('pair_out'))
+    assert sorted(rows) == [(1, 0), (1, 1)]
+
+
+def test_previous_scope_after_resume_waits_for_a_checkpoint_step_with_metadata(storage):
+    coords = capture_tables(storage)
+    worker, poller = _previous_worker(storage)
+    _metadata_row(storage, phase='train', batch=4, training=4)  # Step 4 ran before the resume.
+    _train_iteration(storage, coords, 5, [0], first=5)
+    event = Event('r', 'iteration_end', 'train', 5, 5)
+    assert poller.ready(event, frozenset({1})) is None
+    payload(storage, coords, 0, 0, batch=4, phase='train')
+    assert poller.ready(event, frozenset({1})) is not None
+    assert [e.global_batch_id for _, e in worker.poll_once(poller)] == [5]  # Step 3 of step 4's process is absent.
+    assert storage.client.execute('SELECT current, previous FROM ' + storage.table('pair_out')) == [(1, 1)]
+
+
+def test_previous_scope_waits_for_late_predecessor_after_train_reentry(storage):
+    coords = capture_tables(storage)
+    poller = EventPoller(storage, run_id='r', expected_ranks=[0])
+    _train_iteration(storage, coords, 1, [0])
+    payload(storage, coords, 0, 0, batch=2, phase='train')  # Step 2 ran; its metadata is late.
+    _metadata_row(storage, phase='valid', batch=1, training=2)  # Validation after step 2.
+    payload(storage, coords, 0, 0, batch=1, phase='valid')
+    _train_iteration(storage, coords, 3, [0])
+    event = Event('r', 'iteration_end', 'train', 3, 3)
+    assert poller.ready(event, frozenset({1})) is None
+    _metadata_row(storage, phase='train', batch=2, training=2)
+    assert poller.ready(event, frozenset({1})) is not None
+
+
+def test_previous_scope_across_resume_blocks_only_on_in_run_steps(storage):
+    coords = capture_tables(storage)
+    poller = EventPoller(storage, run_id='r', expected_ranks=[0])
+    payload(storage, coords, 0, 0, batch=5, phase='train')  # Resumed from 4; step 5 metadata is late.
+    _train_iteration(storage, coords, 6, [0], first=5)
+    event = Event('r', 'iteration_end', 'train', 6, 6)
+    assert poller.ready(event, frozenset({1, 2})) is None
+    _metadata_row(storage, phase='train', batch=5, training=5, first=5)
+    assert poller.ready(event, frozenset({1, 2})) is not None  # Step 4 did not run in this process.
+
+
+def _resume_cleanup_sql():
+    from pathlib import Path
+    text = (Path(__file__).parents[1] / 'docs' / 'SIGNALS.md').read_text()
+    section = text[text.index('## Resume from a checkpoint'):]
+    block = section[section.index('```sql\n') + len('```sql\n'):]
+    return block[:block.index('```')]
+
+
+def test_documented_resume_cleanup_removes_steps_after_the_checkpoint(storage):
+    from clickhouse_driver import Client
+    coords = capture_tables(storage)
+    storage.create('raw_eval_phase_boundary', [('model_id', 'String'), ('training_iteration_id', 'Int64'),
+                                               ('phase', 'String'), ('eval_index', 'Int32'),
+                                               ('boundary_type', 'String'), ('next_global_batch_id', 'Int64')])
+    scalar = coords + [('value', 'Float64')]
+    # A process ran steps 1-5 with validation after steps 2 and 4 and stopped at step 5.
+    for step in range(1, 6):
+        payload(storage, coords, 0, 0, batch=step, phase='train')
+        _metadata_row(storage, phase='train', batch=step, training=step, count=2)
+        row = {n: 0 for n, _ in coords}
+        row.update(model_id='r', act_name='grad_norm', direction='iter', phase='train', global_batch_id=step)
+        storage._insert('raw_scalar_float', [dict(row, value=float(step))], scalar)
+        storage.record_completed('r', [('pair', 'iteration_end', 'train', step, step, 0)])
+    for training, batch in ((2, 1), (4, 2)):
+        _metadata_row(storage, phase='valid', batch=batch, training=training)
+        payload(storage, coords, 0, 0, batch=batch, phase='valid')
+        for boundary, start, end in (('entry', batch, batch), ('exit', batch, batch + 1)):
+            _phase_row(storage, phase='valid', training=training, boundary=boundary, start=start, end=end, count=1)
+        columns = storage.schema('raw_eval_phase_boundary')
+        storage._insert('raw_eval_phase_boundary', [dict(zip([n for n, _ in columns], ('r', training, 'valid', 0, 'exit', batch + 1)))], columns)
+        storage.record_completed('r', [('val', 'validation_end', 'valid', training, 0, 0)])
+    for training, start, end in ((2, 1, 3), (4, 3, 5)):
+        _phase_row(storage, phase='train', training=training, boundary='exit', start=start, end=end, count=end - start)
+    payload(storage, coords, 0, 0, batch=4, model='other')  # Another run is untouched.
+    _metadata_row(storage, phase='train', batch=4, training=4, model='other')
+
+    def rows(table, *columns):
+        return sorted(storage.client.execute(f"SELECT {', '.join(columns)} FROM {storage.table(table)}"))
+
+    sql = _resume_cleanup_sql().replace('dmi_training_tensors', 'raw')
+    sql = sql.replace('{run:String}', "'r'").replace('{checkpoint:Int64}', '2')
+    client = Client('localhost', database=storage.database)
+    try:
+        for statement in sql.split(';'):
+            if statement.strip():
+                client.execute(statement)
+    finally:
+        client.disconnect()
+    assert rows('raw', 'model_id', 'phase', 'global_batch_id') == [
+        ('other', 'train', 4), ('r', 'train', 1), ('r', 'train', 2), ('r', 'valid', 1)]
+    assert rows('raw_scalar_float', 'global_batch_id') == [(1,), (2,)]
+    assert rows('raw_iteration_metadata', 'model_id', 'phase', 'training_iteration_id') == [
+        ('other', 'train', 4), ('r', 'train', 1), ('r', 'train', 2), ('r', 'valid', 2)]
+    assert rows('raw_phase_metadata', 'phase', 'training_iteration_id', 'boundary_type') == [
+        ('train', 2, 'exit'), ('valid', 2, 'entry'), ('valid', 2, 'exit')]
+    assert rows('raw_eval_phase_boundary', 'training_iteration_id') == [(2,)]
+    assert storage.load_completed('r') == {('pair', 'iteration_end', 'train', 1, 1, 0),
+                                           ('pair', 'iteration_end', 'train', 2, 2, 0),
+                                           ('val', 'validation_end', 'valid', 2, 0, 0)}
+
+    # The resumed process reruns step 3 with new values.
+    poller = EventPoller(storage, run_id='r', expected_ranks=[0])
+    payload(storage, coords, 0, 0, batch=3, phase='train', data=b'\x00\x00\x80\x3f')
+    _metadata_row(storage, phase='train', batch=3, training=3, first=3)
+    event = poller.ready(Event('r', 'iteration_end', 'train', 3, 3), frozenset({1}))
+    assert event is not None
+    current = storage.read({'from': {'table': 'raw'}, 'select': ['*'], 'scope': {'event': 'current'}}, event, {})
+    assert [row.value.tolist() for row in current] == [[1.0]]
+    previous = {'from': {'table': 'raw'}, 'select': ['*'], 'scope': {'training_iteration': {'previous': 1}}}
+    assert [row.global_batch_id for row in storage.read(previous, event, {})] == [2]
+
+
+@pytest.mark.parametrize('join_use_nulls', [0, 1])
+def test_readiness_treats_a_missing_rank_as_not_ready_under_both_join_settings(storage, join_use_nulls):
+    storage.client.settings['join_use_nulls'] = join_use_nulls
+    assert int(storage.client.execute("SELECT getSetting('join_use_nulls')")[0][0]) == join_use_nulls
+    capture_tables(storage)
+    poller = EventPoller(storage, run_id='r', expected_ranks=[0, 1])
+    iteration_meta(storage, 0, 0, 0, batch=1)
+    iteration_meta(storage, 0, 0, 0, batch=2)
+    iteration_meta(storage, 1, 0, 0, batch=2)
+    step1 = Event('r', 'iteration_end', 'train', 1, 1)
+    step2 = Event('r', 'iteration_end', 'train', 2, 2)
+    assert poller.ready(step1) is None
+    assert poller.ready(step2) is not None
+    assert poller.ready(step2, frozenset({1})) is None
+    iteration_meta(storage, 1, 0, 0, batch=1)
+    assert poller.ready(step2, frozenset({1})) is not None
+    # Rank 1 published its exit but not its iteration metadata.
+    validation = Event('r', 'validation_end', 'valid', 7)
+    for rank in (0, 1):
+        _phase_row(storage, phase='valid', training=7, boundary='exit', start=1, end=2, rank=rank)
+    _metadata_row(storage, phase='valid', batch=1, training=7, count=0)
+    assert poller.ready(validation) is None
+    _metadata_row(storage, phase='valid', batch=1, training=7, count=0, rank=1)
+    assert poller.ready(validation) is not None
+    # A pass that ran no batches is ready on its exit rows alone.
+    empty = Event('r', 'validation_end', 'valid', 8)
+    for rank in (0, 1):
+        _phase_row(storage, phase='valid', training=8, boundary='exit', start=2, end=2, rank=rank)
+    assert poller.ready(empty) is not None
+
+
+def test_zero_count_phase_waits_for_every_batch_metadata_of_every_rank(storage):
+    capture_tables(storage)
+    root = dict(name='meta_count', trigger={'event': 'validation_end'},
+                inputs=[{'from': {'table': 'raw_iteration_metadata'}, 'select': ['*'], 'scope': {'event': 'current'}}],
+                transform='tests.test_signals:count_rows',
+                output=[{'table': 'meta_count_out', 'columns': [{'name': 'n', 'type': 'Int64'}]}])
+    worker = SignalWorker(parse_config({'signals': [root]}), storage)
+    poller = EventPoller(storage, run_id='r', expected_ranks=[0, 1])
+    for rank in (0, 1):
+        _phase_row(storage, phase='valid', training=6, boundary='exit', start=1, end=3, rank=rank)
+        _metadata_row(storage, phase='valid', batch=1, training=6, count=0, rank=rank)
+    _metadata_row(storage, phase='valid', batch=2, training=6, count=0, rank=0)
+    assert worker.poll_once(poller) == []
+    _metadata_row(storage, phase='valid', batch=2, training=6, count=0, rank=1)
+    assert [(name, e.start, e.end) for name, e in worker.poll_once(poller)] == [('meta_count', 1, 3)]
+    assert storage.client.execute('SELECT n FROM ' + storage.table('meta_count_out')) == [(4,)]
+
+
+def test_phase_ending_in_an_aborted_step_is_ready(storage):
+    capture_tables(storage)
+    root = dict(name='meta_count', trigger={'event': 'phase_end', 'phase': 'train'},
+                inputs=[{'from': {'table': 'raw_iteration_metadata'}, 'select': ['*'], 'scope': {'event': 'current'}}],
+                transform='tests.test_signals:count_rows',
+                output=[{'table': 'meta_count_out', 'columns': [{'name': 'n', 'type': 'Int64'}]}])
+    worker = SignalWorker(parse_config({'signals': [root]}), storage)
+    poller = EventPoller(storage, run_id='r', expected_ranks=[0])
+    _phase_row(storage, phase='train', training=2, boundary='exit', start=1, end=3, rank=0)
+    _metadata_row(storage, phase='train', batch=1, training=1, count=0, rank=0)
+    assert worker.poll_once(poller) == []
+    # The last step ended in a controlled abort: it has no advancing attempt.
+    _metadata_row(storage, phase='train', batch=2, training=2, count=0, rank=0, status=-1)
+    assert [(name, e.start, e.end) for name, e in worker.poll_once(poller)] == [('meta_count', 1, 3)]
+
+
+def test_outer_join_returns_none_for_an_unmatched_tensor(storage):
+    import torch
+    seed(storage, 'lt', [('id', 'Int64')], [{'id': 1}, {'id': 2}])
+    seed(storage, 'rt', [('id', 'Int64'), ('x', 'Tensor')], [{'id': 1, 'x': torch.empty(0, dtype=torch.float32)}])
+    query = {'from': {'table': 'lt', 'as': 'l'},
+             'joins': [{'type': 'left', 'from': {'table': 'rt', 'as': 'r'},
+                        'on': [{'left': 'l.id', 'op': '=', 'right': 'r.id'}]}],
+             'select': [{'column': 'l.id', 'as': 'id'}, {'column': 'r.x', 'as': 'x'}], 'order_by': ['id']}
+    rows = storage.read(query, Event('r', 'validation_end', 'valid', 1), {})
+    assert [row.id for row in rows] == [1, 2]
+    assert rows[0].x.dtype is torch.float32 and rows[0].x.shape == (0,)
+    assert rows[1].x is None
+
+
+def test_previous_scope_reads_only_the_advancing_train_iteration_metadata(storage):
+    capture_tables(storage)
+    _metadata_row(storage, phase='train', batch=1, training=1, attempt=0, status=0)
+    _metadata_row(storage, phase='train', batch=1, training=1, attempt=1)
+    _metadata_row(storage, phase='valid', batch=1, training=1)
+    _metadata_row(storage, phase='train', batch=2, training=2)
+    event = Event('r', 'iteration_end', 'train', 2, 2)
+    query = {'from': {'table': 'raw_iteration_metadata'}, 'select': ['*'],
+             'scope': {'training_iteration': {'previous': 1}}}
+    assert [(r.phase, r.attempt_id, r.status) for r in storage.read(query, event, {})] == [('train', 1, 1)]
+    # Other tables keyed by training iteration keep every row of that iteration.
+    seed(storage, 'derived', [('run_id', 'String'), ('phase', 'String'), ('training_iteration_id', 'Int64')],
+         [{'run_id': 'r', 'phase': phase, 'training_iteration_id': 1} for phase in ('train', 'valid')])
+    query['from'] = {'table': 'derived'}
+    assert sorted(r.phase for r in storage.read(query, event, {})) == ['train', 'valid']
+
+
+def test_current_phase_metadata_is_limited_to_the_event_pass(storage):
+    capture_tables(storage)
+    for eval_index, start in ((0, 1), (1, 3)):
+        for boundary, end in (('entry', start), ('exit', start + 2)):
+            _phase_row(storage, phase='valid', training=5, boundary=boundary, start=start, end=end,
+                       count=4, eval_index=eval_index)
+    query = {'from': {'table': 'raw_phase_metadata'}, 'select': ['*'], 'where': {'boundary_type': 'exit'},
+             'scope': {'event': 'current'}}
+    event = Event('r', 'validation_end', 'valid', 5, eval_index=1, start=3, end=5)
+    assert [(r.eval_index, r.global_batch_id_start) for r in storage.read(query, event, {})] == [(1, 3)]

@@ -274,7 +274,7 @@ def test_example_quality_signals_run_in_the_worker(storage):
             rows.append(_tensor_row(coords, 'router_logits', batch, dataset, torch.randn(40, 4, generator=g), layer=layer))
     storage._insert('raw', rows, tensor_columns)
     meta = storage.schema('raw_iteration_metadata')
-    storage._insert('raw_iteration_metadata', [dict(zip([n for n, _ in meta], ('r', 'valid', b, 5, 0, 0, 0, 1, 0, 1)))
+    storage._insert('raw_iteration_metadata', [dict(zip([n for n, _ in meta], ('r', 'valid', b, 5, 0, 0, 0, 1, 0, 1, 1)))
                                                for b in range(1, 17)], meta)
     document = yaml.safe_load((Path(__file__).parents[1] / 'examples/signals/quality.yaml').read_text())
     groups = {'a': [0], 'ab': [0, 1]}

@@ -33,9 +33,12 @@ def readiness_query(storage, event, expected_ranks, previous=()):
     """One statement: metadata consensus + filtered unique payload counts per rank.
 
     ``previous`` lists the steps of ``training_iteration.previous`` reads of a train
-    iteration root. Each referenced iteration with any iteration metadata in the
-    run must be ready as well; one without metadata never ran in this run (the
-    first step after start or resume) and does not block.
+    iteration root. The root's metadata carries the first train step of the
+    process that ran it. A referenced iteration from that step on ran in the same
+    process and must be ready; missing metadata keeps the root pending. An
+    earlier one must be ready only when it has iteration metadata; without it,
+    it is not part of this run (the step before the first step after start or
+    resume) and does not block.
     """
     ranks = tuple(sorted(set(expected_ranks)))
     if not ranks or any(type(rank) is not int or rank < 0 for rank in ranks):
@@ -60,7 +63,8 @@ def readiness_query(storage, event, expected_ranks, previous=()):
             SELECT global_batch_id AS batch, producer_rank,
               countDistinctIf(tuple(attempt_id, expected_tensor_count), status=1) AS variants,
               anyIf(attempt_id, status=1) AS selected_attempt, anyIf(expected_tensor_count, status=1) AS expected,
-              countIf(status=1) AS present, count() AS seen
+              countIf(status=1) AS present, count() AS seen,
+              maxIf(process_first_training_iteration_id, status=1) AS first_step
             FROM {iteration_table} WHERE model_id=%(run)s AND phase=%(phase)s AND global_batch_id IN %(batch_set)s
             AND eval_index=%(eval)s GROUP BY global_batch_id, producer_rank),
           payload AS ({payload}),
@@ -73,20 +77,24 @@ def readiness_query(storage, event, expected_ranks, previous=()):
           ), keys AS (SELECT arrayJoin(CAST(%(batches)s AS Array(Int64))) AS batch, arrayJoin(%(ranks)s) AS producer_rank),
           per_batch AS (
             SELECT k.batch AS batch, sum(m.seen) AS seen, any(m.selected_attempt) AS attempt_id,
-              toUInt8(min(m.present>0 AND m.variants=1 AND ifNull(c.actual,0)=m.expected)
+              toUInt8(min(ifNull(m.present,0)>0 AND m.variants=1 AND ifNull(c.actual,0)=m.expected)
                 AND uniqExact(m.selected_attempt)=1) AS ready
             FROM keys k LEFT JOIN m ON k.batch=m.batch AND k.producer_rank=m.producer_rank
-            LEFT JOIN counts c ON k.batch=c.batch AND k.producer_rank=c.producer_rank GROUP BY k.batch)
-          SELECT toUInt8(countIf(batch=%(batch)s AND ready=1)=1 AND countIf(batch!=%(batch)s AND ready=0 AND seen>0)=0) AS ready,
+            LEFT JOIN counts c ON k.batch=c.batch AND k.producer_rank=c.producer_rank GROUP BY k.batch),
+          root AS (SELECT max(first_step) AS first_step FROM m WHERE batch=%(batch)s)
+          SELECT toUInt8(countIf(batch=%(batch)s AND ready=1)=1 AND countIf(batch!=%(batch)s AND ready=0
+               AND (seen>0 OR (root.first_step>0 AND batch>=root.first_step)))=0) AS ready,
              anyIf(attempt_id, batch=%(batch)s) AS attempt_id, toInt64(%(batch)s) AS start, toInt64(%(batch)s)+1 AS end
-          FROM per_batch'''
+          FROM per_batch CROSS JOIN root'''
         return sql, params
     phase_table = storage.table(storage.base_table + '_phase_metadata')
     # All metadata is independent of insertion order. Distinct attempts remain part
     # of identity, including at phase end; only duplicate delivery collapses. Reads
     # of the event select advancing attempts through iteration metadata, so the
     # range must also hold every attempt's metadata: per rank, their unique counts
-    # sum to the phase count, as the producer accumulates it.
+    # sum to the phase count, as the producer accumulates it, and every batch of
+    # the range has its final (advancing or aborted) attempt, which zero counts
+    # cannot show.
     sql = f'''WITH m AS (
         SELECT producer_rank, countDistinct(tuple(global_batch_id_start, global_batch_id_end, expected_tensor_count)) AS variants,
           any(expected_tensor_count) AS expected,
@@ -101,16 +109,18 @@ def readiness_query(storage, event, expected_ranks, previous=()):
         AND p.global_batch_id>=m.start AND p.global_batch_id<m.end
         AND p.act_name != 'iteration_attempt_status' GROUP BY p.producer_rank
       ), attempts AS (
-        SELECT producer_rank, sum(expected) AS expected, max(variants) AS variants FROM (
-          SELECT i.producer_rank AS producer_rank, any(i.expected_tensor_count) AS expected,
-            countDistinct(tuple(i.status, i.expected_tensor_count)) AS variants
+        SELECT producer_rank, sum(expected) AS expected, max(variants) AS variants,
+          uniqExactIf(batch, terminal) AS batches FROM (
+          SELECT i.producer_rank AS producer_rank, i.global_batch_id AS batch, any(i.expected_tensor_count) AS expected,
+            countDistinct(tuple(i.status, i.expected_tensor_count)) AS variants, max(i.status!=0) AS terminal
           FROM {iteration_table} i INNER JOIN m ON i.producer_rank=m.producer_rank
           WHERE i.model_id=%(run)s AND i.phase=%(phase)s AND i.eval_index=%(eval)s
           AND i.global_batch_id>=m.start AND i.global_batch_id<m.end
           GROUP BY i.producer_rank, i.global_batch_id, i.attempt_id) GROUP BY producer_rank
       ), ranks AS (SELECT arrayJoin(%(ranks)s) AS producer_rank)
-      SELECT toUInt8(count() > 0 AND min(m.present>0 AND m.variants=1 AND ifNull(c.actual,0)=m.expected
-           AND a.variants<=1 AND a.expected=m.expected) AND uniqExact(tuple(m.start,m.end))=1) AS ready,
+      SELECT toUInt8(count() > 0 AND min(ifNull(m.present,0)>0 AND m.variants=1 AND ifNull(c.actual,0)=m.expected
+           AND ifNull(a.variants,0)<=1 AND ifNull(a.expected,0)=m.expected AND ifNull(a.batches,0)=m.end-m.start)
+           AND uniqExact(tuple(m.start,m.end))=1) AS ready,
          toInt32(0) AS attempt_id, any(m.start) AS start, any(m.end) AS end
       FROM ranks r LEFT JOIN m ON r.producer_rank=m.producer_rank
       LEFT JOIN counts c ON r.producer_rank=c.producer_rank
