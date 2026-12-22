@@ -98,6 +98,8 @@ class MegatronScheduleRuntime:
         # checked against them rather than against the current phase position.
         self._last_finished_training_id: int | None = None
         self._iteration_begun_in_phase = False
+        # First train global batch id begun since start or checkpoint load; -1 before.
+        self._process_first_training_iteration_id = -1
         self._active_attempt_id: int | None = None
         self._next_attempt_id = 0
         self._d2h_windows_enabled = False
@@ -408,6 +410,7 @@ class MegatronScheduleRuntime:
         self._logical_training_iteration_id = None
         self._last_finished_training_id = checkpoint_iteration
         self._iteration_begun_in_phase = False
+        self._process_first_training_iteration_id = -1
         self._active_attempt_id = None
         self._next_attempt_id = 0
         self._attempt_statuses.clear()
@@ -448,6 +451,8 @@ class MegatronScheduleRuntime:
             raise ValueError("DMI training global_batch_id must be positive")
         self._logical_training_iteration_id = global_batch_id
         self._iteration_begun_in_phase = True
+        if self._process_first_training_iteration_id < 0:
+            self._process_first_training_iteration_id = global_batch_id
         self.global_batch_id = global_batch_id
         self._active_attempt_id = None
         self._next_attempt_id = 0
@@ -1029,9 +1034,10 @@ class MegatronScheduleRuntime:
             "iteration_metadata",
             (str(self.adaptor.model_id), self.phase, int(self.global_batch_id), int(training_id),
              int(self._phase_eval_index), int(self.producer_rank), int(attempt_id), int(status),
-             int(weights_updated), int(count)),
-            ("string", "string", "int64", "int64", "int32", "int32", "int32", "int32", "int32", "int64"),
-            nbytes=56,
+             int(weights_updated), int(count), int(self._process_first_training_iteration_id)),
+            ("string", "string", "int64", "int64", "int32", "int32", "int32", "int32", "int32", "int64",
+             "int64"),
+            nbytes=64,
         )
 
     def _submit_phase_metadata(self, boundary_type: str) -> None:

@@ -94,11 +94,14 @@ See [`examples/signals/monitoring.yaml`](../examples/signals/monitoring.yaml) an
 - `select` accepts column names, `*`, `alias.*`, and
   `{column: alias.column, as: result_name}`. Name an entire logical Tensor column
   to select its dtype/shape/bytes representation and decode it into a CPU tensor.
+  A Tensor column from the unmatched side of an outer join decodes to `None`.
 - `where` accepts equality or `{eq, ne, lt, le, gt, ge, in}` predicates. Values
   are bound as parameters. `order_by` is a list of column names; otherwise row
   order is unspecified.
 - `scope.event: current` restricts captured inputs to the root's iteration and
-  accepted attempt, or the phase batch range (advancing attempts only).
+  accepted attempt, or the phase batch range (advancing attempts only). Tables
+  keyed by training iteration that carry `eval_index` (phase metadata,
+  evaluation boundaries) are also limited to the event's evaluation pass.
   `scope.phase` and `scope.layers` filter stored coordinates. Omitted layers
   mean all layers. `[-1]` means the final zero-based global layer.
   `scope.layers` does not filter model-level rows (`layer_no = -1`: losses,
@@ -112,11 +115,15 @@ See [`examples/signals/monitoring.yaml`](../examples/signals/monitoring.yaml) an
   earlier iteration of a train `iteration_end` root (its advancing attempt), for
   example the previous weight snapshot. The initial/resume snapshot (attempt -1)
   is not an attempt and is never returned. It cannot be combined with `from`,
-  `through` or `scope.event`, and fails under any other root event. The root,
-  including reads in the on-demand Signals it uses, waits until each referenced
-  iteration is ready. An iteration without any iteration metadata in the run
-  (such as the one before the first step after start or resume) does not block
-  and reads no rows.
+  `through` or `scope.event`, and fails under any other root event. Reading
+  `<base>_iteration_metadata` this way returns that iteration's advancing train
+  row. The root, including reads in the on-demand Signals it uses, waits until
+  each referenced iteration is ready. Each iteration metadata row carries the
+  first train step of the process that wrote it. A referenced iteration from the
+  root's first step on ran in the same process: the root waits for its metadata
+  however late it arrives. An earlier iteration (the one before the first step
+  after start or resume) blocks only when it has iteration metadata in the run;
+  without metadata it reads no rows.
 - `params` is an optional mapping passed to the transform as keyword arguments
   after the positional inputs. Without `params` the transform receives only its
   inputs.
@@ -226,9 +233,16 @@ adds `<base>_iteration_metadata` and `<base>_phase_metadata`. The existing
 replicated `iteration_attempt_status` scalar remains for older readers; it is
 excluded from payload readiness counts.
 
-Every rank publishes one iteration metadata entry per attempt. `status=1`
+Every rank publishes one iteration metadata entry per attempt with the columns
+`model_id`, `phase`, `global_batch_id`, `training_iteration_id`, `eval_index`,
+`producer_rank`, `attempt_id`, `status`, `weights_updated`,
+`expected_tensor_count` and `process_first_training_iteration_id`. `status=1`
 advances, `0` retries, `-1` aborts; `weights_updated` separately records optimizer
-success. Validation emits attempt zero with no weight update. Counts are taken
+success. `process_first_training_iteration_id` is the first train step the
+process began after start or checkpoint load (`1` on a fresh start, the
+checkpoint iteration plus one after a resume), on train and evaluation rows
+alike; it is `-1` on rows written before the process began a train step.
+Validation emits attempt zero with no weight update. Counts are taken
 from scheduled record descriptors **after sample splitting**, including scalar
 captures, and not from successful database writes. Graph-plan capture itself
 is excluded; live graph replay contributes. Initial/resume snapshots are outside
@@ -241,13 +255,71 @@ uses one statement over the declared batch range, including **all attempts**;
 only duplicate insertion of the same identity is deduplicated. A late earlier
 batch therefore prevents phase readiness even when the final batch is stored.
 Each rank's iteration metadata for the range must also be stored: the counts of
-its attempts must add up to the phase count, since `scope.event: current` reads
-select advancing attempts through that metadata.
+its attempts must add up to the phase count, and every batch of the range must
+have its final attempt, advancing or aborted, including batches that expect no
+rows. `scope.event: current` reads select advancing attempts through that
+metadata.
+A rank without metadata is not ready under either `join_use_nulls` setting.
 Training publishes metadata asynchronously and does not poll the database.
 
 Use a **new base table** for schema-v3 capture. Old tables are not silently
 altered, and historical runs cannot supply the new completeness metadata.
+This also applies to iteration metadata tables without
+`process_first_training_iteration_id`: capture into a new base table.
 `MegatronTrainingReader` continues reading legacy schema-v2 payload tables.
+
+## Resume from a checkpoint
+
+DMI does not invalidate stored rows. Rows written by a stopped process stay,
+and resuming from checkpoint iteration `C` reruns train steps `C+1` through the
+step where it stopped. Readiness requires each step's rows to come from one
+process, so before resuming, delete the run's rows of **every** step after `C`,
+not only the last one. Stop the Signal worker and wait until the training
+processes have exited first. Then run, with your base table in place of
+`dmi_training_tensors`:
+
+```sql
+-- Payload rows. Validation and test rows are found through the iteration
+-- metadata, so they are deleted before it.
+DELETE FROM dmi_training_tensors WHERE model_id = {run:String} AND (
+    (phase = 'train' AND global_batch_id > {checkpoint:Int64})
+    OR (phase, global_batch_id) IN (
+        SELECT phase, global_batch_id FROM dmi_training_tensors_iteration_metadata
+        WHERE model_id = {run:String} AND phase != 'train'
+        AND training_iteration_id > {checkpoint:Int64}));
+DELETE FROM dmi_training_tensors_scalar_float WHERE model_id = {run:String} AND (
+    (phase = 'train' AND global_batch_id > {checkpoint:Int64})
+    OR (phase, global_batch_id) IN (
+        SELECT phase, global_batch_id FROM dmi_training_tensors_iteration_metadata
+        WHERE model_id = {run:String} AND phase != 'train'
+        AND training_iteration_id > {checkpoint:Int64}));
+DELETE FROM dmi_training_tensors_scalar_int WHERE model_id = {run:String} AND (
+    (phase = 'train' AND global_batch_id > {checkpoint:Int64})
+    OR (phase, global_batch_id) IN (
+        SELECT phase, global_batch_id FROM dmi_training_tensors_iteration_metadata
+        WHERE model_id = {run:String} AND phase != 'train'
+        AND training_iteration_id > {checkpoint:Int64}));
+-- Lifecycle metadata.
+DELETE FROM dmi_training_tensors_iteration_metadata
+WHERE model_id = {run:String} AND training_iteration_id > {checkpoint:Int64};
+DELETE FROM dmi_training_tensors_phase_metadata
+WHERE model_id = {run:String} AND training_iteration_id > {checkpoint:Int64};
+DELETE FROM dmi_training_tensors_eval_phase_boundary
+WHERE model_id = {run:String} AND training_iteration_id > {checkpoint:Int64};
+-- Signal completion of events after the checkpoint.
+DELETE FROM dmi_training_tensors_signal_complete
+WHERE run_id = {run:String} AND training_iteration > {checkpoint:Int64};
+```
+
+For example, save it as `resume_cleanup.sql` and run:
+
+```bash
+clickhouse-client --database default --param_run=RUN --param_checkpoint=C < resume_cleanup.sql
+```
+
+Also delete each persisted Signal output's rows of events after `C`, selected
+by that Signal's own key columns. The worker then computes those events again
+from the rerun steps.
 
 ## Reconstruction
 

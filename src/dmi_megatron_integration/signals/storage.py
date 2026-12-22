@@ -93,7 +93,10 @@ def decode_rows(data, columns):
             dtype = row[stem + 'dtype']
             shape = row[stem + 'shape']
             payload = row[stem + 'bytes']
-            if not payload:
+            if not dtype:
+                # The unmatched side of an outer join; stored tensors always have a dtype.
+                tensor = None
+            elif not payload:
                 import torch
                 tensor = torch.empty(shape, dtype=MegatronTrainingReader.bytes_to_torch_dtype(dtype))
             else:
@@ -211,7 +214,7 @@ class ClickHouseStorage:
             else:
                 conditions.append(quote(name) + ' = ' + bind(value))
         scope = query.get('scope', {})
-        def source_filters(columns):
+        def source_filters(source, columns):
             """Automatic run and scope filters of one input, applied before any join."""
             filters = []
             if 'model_id' in columns:
@@ -256,12 +259,18 @@ class ClickHouseStorage:
                                            + ' WHERE ' + ' AND '.join(predicates) + ')')
                 elif 'training_iteration_id' in columns:
                     filters.append(quote('training_iteration_id') + ' = ' + bind(event.training_iteration))
+                    if 'eval_index' in columns:
+                        # Separate passes at one training iteration, such as the final validation.
+                        filters.append(quote('eval_index') + ' = ' + bind(event.eval_index))
             if 'previous' in scope.get('training_iteration', {}):
                 if event.event != 'iteration_end' or event.phase != 'train':
                     raise ValueError('training_iteration.previous needs a train iteration_end root')
                 steps = scope['training_iteration']['previous']
                 if 'training_iteration_id' in columns:
                     filters.append(quote('training_iteration_id') + ' = ' + bind(event.training_iteration - steps))
+                    if source.get('table') == self.base_table + '_iteration_metadata':
+                        # The advancing train attempt only, as for captured rows.
+                        filters.extend([quote('phase') + " = 'train'", quote('status') + ' = 1'])
                 elif {'phase', 'global_batch_id', 'model_id'} <= columns:
                     batch = event.global_batch_id - steps
                     filters.extend([quote('phase') + " = 'train'", quote('global_batch_id') + ' = ' + bind(batch)])
@@ -298,7 +307,7 @@ class ClickHouseStorage:
         def filtered(sql, alias):
             # Filtering each input before the join keeps the unmatched rows of
             # LEFT, RIGHT and FULL joins; explicit WHERE applies to the result.
-            filters = source_filters(aliases[alias][1])
+            filters = source_filters(*aliases[alias])
             if filters:
                 sql = '(SELECT * FROM ' + sql + ' WHERE ' + ' AND '.join(filters) + ')'
             return sql + ' AS ' + quote(alias)
