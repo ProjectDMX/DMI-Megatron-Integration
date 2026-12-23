@@ -74,7 +74,8 @@ restart. If the process is killed after an event's outputs are written and
 before its completion rows, that event is written again after the restart.
 Changing a Signal's transform or YAML does not recompute recorded events; to
 recompute, delete that run's rows of the Signal from its output tables and from
-`<base>_signal_complete`. `cache.mode: once` results survive worker restarts in
+`<base>_signal_complete` (an output table can tell runs apart only through a
+declared `model_id` or `run_id` column). `cache.mode: once` results survive worker restarts in
 ClickHouse.
 
 ## YAML and transform contract
@@ -88,9 +89,12 @@ See [`examples/signals/monitoring.yaml`](../examples/signals/monitoring.yaml) an
   Inputs can join multiple real/virtual sources with explicit aliases and `on`
   comparisons. Virtual references must resolve to `on_demand` producers,
   including when used in joins. Forward references work; cycles are rejected.
-  The run filter (`model_id`/`run_id`) and `scope` filters apply to each source
-  before the join, so `left`, `right` and `full` joins keep unmatched rows;
-  `where` applies to the joined rows.
+  The run filter (`model_id`, else `run_id`) applies to each source that has
+  one of these columns, and `scope` filters apply to each source, before the
+  join, so `left`, `right` and `full` joins keep unmatched rows; `where`
+  applies to the joined rows. Output tables have only their declared columns:
+  declare a `model_id` column, filled from the input rows, in an output that
+  is read again or must be told apart by run, or every run's rows are read.
 - `select` accepts column names, `*`, `alias.*`, and
   `{column: alias.column, as: result_name}`. Name an entire logical Tensor column
   to select its dtype/shape/bytes representation and decode it into a CPU tensor.
@@ -278,11 +282,15 @@ This also applies to iteration metadata tables without
 Resume a captured run under a **new model ID** (`--dmi-model-id`), and run its
 Signal worker with that ID as `--run-id`. DMI does not invalidate stored rows: a
 process that stopped after checkpoint iteration `C` can leave rows of steps
-after `C`, including partly written evaluation batches, and a resumed process
-numbers its validation and test batches from 1 again. Under the same ID these
-rows would mix with the rerun's. The rows of the old ID stay as they are and
-are not read by the new run's Signals. The new run's first train step is `C+1`:
-a `previous` read of step `C` or earlier reads no rows and does not wait.
+after `C`, including partly written evaluation batches. A resumed process
+continues validation batch IDs from the checkpoint's consumed validation
+samples and starts test batch IDs at 1, so both can repeat IDs that the stopped
+process wrote after `C`. Under the same ID these rows would mix with the
+rerun's. The rows of the old ID stay as they are; the new run's Signals do not
+read them from tables with a `model_id` or `run_id` column (see the run filter
+above). The new run's first train step is `C+1` (1 with `--finetune`, which
+also starts validation at 1): a `previous` read of step `C` or earlier reads no
+rows and does not wait.
 `cache: once` results are keyed by run ID, so the new run computes them again.
 
 Exact resume (`--dmi-exact-resume`) already requires a child run ID and model ID

@@ -207,14 +207,17 @@ class _Adaptor:
             global_batch_id=1, microbatch_id=microbatch, valid_counts=(1, 1),
             dataset_ids=dataset_ids))
 
-    def capture(self):
+    def capture(self, calls=1):
+        # calls=2 runs the hook twice in one graph: two entries of one key with
+        # invocation ids 0 and 1, so every replay takes the template-miss path.
         self.event(0)
         self.adaptor.begin_capture_plan(warmup_enabled=True, capture_direction=HookPhase.FWD)
         graph = torch.cuda.CUDAGraph()
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.graph(graph, stream=stream):
-            self.hook(self.local)
+            for _ in range(calls):
+                self.hook(self.local)
         torch.cuda.current_stream().wait_stream(stream)
         return graph, self.adaptor.finish_capture_plan()
 
@@ -352,3 +355,52 @@ def test_retry_of_an_oversized_replay_hit_keeps_invocation_zero(adaptor):
     assert adaptor.replay(graph, plan) is StepReservation.RESERVED
     assert adaptor.finish() == (4, 4)
     assert _invocations(adaptor.root) == [(1, 0), (2, 0)]
+
+
+@pytest.mark.parametrize("debug", [False, True], ids=["native", "debug"])
+def test_retry_of_a_refused_two_entry_replay_keeps_invocation_ids(adaptor, monkeypatch, debug):
+    graph, plan = adaptor.capture(calls=2)
+    monkeypatch.setattr(hook_point, "_MONITORING_DEBUG", debug)
+    adaptor.event(1, dataset_ids=(0, 1 << 31))  # The second entry's encoding fails.
+    with pytest.raises(ValueError):
+        adaptor.replay(graph, plan)
+    adaptor.event(1, dataset_ids=(0, 1))  # The same microbatch in the same attempt.
+    assert adaptor.replay(graph, plan) is StepReservation.RESERVED
+    assert adaptor.finish() == (4, 4)
+    assert _invocations(adaptor.root) == [(1, 0), (1, 1)]
+
+
+def test_retry_of_an_oversized_two_entry_replay_miss_keeps_invocation_ids(adaptor, monkeypatch):
+    graph, plan = adaptor.capture(calls=2)
+    adaptor.event(1)
+    monkeypatch.setattr(adaptor.runtime, "_combined_submit",
+                        lambda *args, **kwargs: int(StepReservation.OVERSIZED))
+    assert adaptor.replay(graph, plan) is StepReservation.OVERSIZED
+    monkeypatch.undo()
+    monkeypatch.setattr(hook_point, "_MONITORING_DEBUG", False)
+    adaptor.event(1)
+    assert adaptor.replay(graph, plan) is StepReservation.RESERVED
+    assert adaptor.finish() == (4, 4)
+    assert _invocations(adaptor.root) == [(1, 0), (1, 1)]
+
+
+@pytest.mark.parametrize("path", ["eager", "replay"])
+def test_retry_after_capture_was_disabled_keeps_invocation_zero(adaptor, path):
+    graph, plan = adaptor.capture() if path == "replay" else (None, None)
+
+    def emit():
+        if graph is None:
+            adaptor.hook(adaptor.local)
+            return None
+        return adaptor.replay(graph, plan)
+
+    adaptor.event(1)
+    adaptor.engine.set_capture_enabled(False)
+    result = emit()
+    assert graph is None or result is StepReservation.SKIPPED
+    adaptor.engine.set_capture_enabled(True)
+    adaptor.event(1)  # The same microbatch in the same attempt.
+    emit()
+    assert adaptor.finish() == (2, 2)
+    assert _invocations(adaptor.root) == [(1, 0)]
+
