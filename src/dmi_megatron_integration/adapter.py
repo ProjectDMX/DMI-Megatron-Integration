@@ -1223,10 +1223,13 @@ class MegatronAdaptor:
                                             key=key)
             if reservation is not None:
                 return reservation
-            return self.record_runtime._emit_prepared_output(
-                entry, self._record_metadata(ctx, semantics), output,
-                reservation_bytes=reservation_bytes,
+            metadata = self._record_metadata(ctx, semantics)
+            reservation = self.record_runtime._emit_prepared_output(
+                entry, metadata, output, reservation_bytes=reservation_bytes,
             )
+            if reservation is StepReservation.SKIPPED:  # Capture is disabled: nothing was scheduled.
+                self._release_invocation(metadata, semantics.output_id)
+            return reservation
         entry, input_bytes = ProducerPlanEntry._from_eager_output(
             output_id=semantics.output_id,
             output_spec=output_spec,
@@ -1250,10 +1253,13 @@ class MegatronAdaptor:
         reservation_bytes = (_align_up(input_bytes)
                              if entry.transport_type is TransportType.IDENTITY
                              else self._resolved_output_bytes(entry, semantics, self._event_packing))
-        return self.record_runtime._emit_prepared_output(
-            entry, self._record_metadata(ctx, semantics), output,
-            reservation_bytes=reservation_bytes,
+        metadata = self._record_metadata(ctx, semantics)
+        reservation = self.record_runtime._emit_prepared_output(
+            entry, metadata, output, reservation_bytes=reservation_bytes,
         )
+        if reservation is StepReservation.SKIPPED:  # Capture is disabled: nothing was scheduled.
+            self._release_invocation(metadata, semantics.output_id)
+        return reservation
 
     def _build_eager_entry(
         self,
@@ -1375,10 +1381,13 @@ class MegatronAdaptor:
         if ctx is None:
             raise RuntimeError("Megatron DMI hook emitted without a schedule event")
         metadata = self._record_metadata(ctx, semantics)
-        return self.record_runtime._emit_prepared_output(
+        reservation = self.record_runtime._emit_prepared_output(
             entry, metadata, output,
             reservation_bytes=self._resolved_output_bytes(entry, semantics, self._event_packing),
         )
+        if reservation is StepReservation.SKIPPED:  # Capture is disabled: nothing was scheduled.
+            self._release_invocation(metadata, semantics.output_id)
+        return reservation
 
     def emit_iteration_output(
         self,
@@ -1399,10 +1408,14 @@ class MegatronAdaptor:
             output_spec=output_spec,
             output=output,
         )
-        return self.record_runtime._emit_prepared_output(
-            entry, self._record_metadata(ctx, semantics), output,
+        metadata = self._record_metadata(ctx, semantics)
+        reservation = self.record_runtime._emit_prepared_output(
+            entry, metadata, output,
             reservation_bytes=_align_up(output.tensor.numel() * output.tensor.element_size()),
         )
+        if reservation is StepReservation.SKIPPED:  # Capture is disabled: nothing was scheduled.
+            self._release_invocation(metadata, semantics.output_id)
+        return reservation
 
     @staticmethod
     def _resolved_output_bytes(
@@ -1501,7 +1514,8 @@ class MegatronAdaptor:
         except Exception:
             self._release_invocations(metadata, state.semantics)
             raise
-        if reservation is StepReservation.OVERSIZED:
+        if reservation is StepReservation.OVERSIZED or reservation is StepReservation.SKIPPED:
+            # Nothing was scheduled (SKIPPED: capture is disabled).
             self._release_invocations(metadata, state.semantics)
         return reservation
 
@@ -1609,8 +1623,9 @@ class MegatronAdaptor:
             self._release_invocations(metadata, state.semantics)
             raise
         if reservation is StepReservation.OVERSIZED:
-            # Nothing was published for an oversized replay.
-            for item, descriptor in zip(metadata, descriptors):
+            # Nothing was published for an oversized replay. Latest allocation
+            # first, as in _release_invocations.
+            for item, descriptor in reversed(tuple(zip(metadata, descriptors))):
                 record_format._discard_encoded(item, descriptor)
         return reservation
 
@@ -1680,7 +1695,8 @@ class MegatronAdaptor:
         except Exception:
             self._release_invocations(metadata, plan._semantics)
             raise
-        if reservation is StepReservation.OVERSIZED:
+        if reservation is StepReservation.OVERSIZED or reservation is StepReservation.SKIPPED:
+            # Nothing was scheduled (SKIPPED: capture is disabled).
             self._release_invocations(metadata, plan._semantics)
         return reservation
 
@@ -1863,8 +1879,11 @@ class MegatronAdaptor:
         )
 
     def _release_invocations(self, metadata, semantics) -> None:
-        # Also covers outputs never encoded; releasing an id twice is harmless.
-        for item, semantic in zip(metadata, semantics):
+        # Latest allocation first: the allocator takes back only a key's latest
+        # id, and one call can hold several ids of a key (forward and retained
+        # recomputation). Also covers outputs never encoded and ids already
+        # taken back; releasing an id twice is harmless.
+        for item, semantic in reversed(tuple(zip(metadata, semantics))):
             self._release_invocation(item, semantic.output_id)
 
     def _allocate_invocation_id(

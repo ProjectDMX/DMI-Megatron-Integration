@@ -60,6 +60,8 @@ def readiness_query(storage, event, expected_ranks, previous=()):
         params.update(batches=batches, batch_set=tuple(batches), skipped=SKIPPED_ITERATION_STATUS)
         # All metadata is independent of insertion order. Rows of any status show
         # that an iteration ran in this run; only the advancing attempt is counted.
+        # A rank's step is skipped only when all its rows for the step are skip
+        # rows; a rank that reports both a skip and an attempt leaves it pending.
         sql = f'''WITH m AS (
             SELECT global_batch_id AS batch, producer_rank,
               countDistinctIf(tuple(attempt_id, expected_tensor_count), status=1) AS variants,
@@ -78,9 +80,9 @@ def readiness_query(storage, event, expected_ranks, previous=()):
           ), keys AS (SELECT arrayJoin(CAST(%(batches)s AS Array(Int64))) AS batch, arrayJoin(%(ranks)s) AS producer_rank),
           per_batch AS (
             SELECT k.batch AS batch, sum(m.seen) AS seen, any(m.selected_attempt) AS attempt_id,
-              toUInt8(min(ifNull(m.skipped,0)>0)) AS skipped,
-              toUInt8(min(ifNull(m.present,0)>0 AND m.variants=1 AND ifNull(c.actual,0)=m.expected)
-                AND uniqExact(m.selected_attempt)=1) AS ready
+              toUInt8(min(ifNull(m.skipped,0)>0 AND m.seen=m.skipped)) AS skipped,
+              toUInt8(min(ifNull(m.present,0)>0 AND ifNull(m.skipped,0)=0 AND m.variants=1
+                AND ifNull(c.actual,0)=m.expected) AND uniqExact(m.selected_attempt)=1) AS ready
             FROM keys k LEFT JOIN m ON k.batch=m.batch AND k.producer_rank=m.producer_rank
             LEFT JOIN counts c ON k.batch=c.batch AND k.producer_rank=c.producer_rank GROUP BY k.batch),
           root AS (SELECT max(first_step) AS first_step FROM m WHERE batch=%(batch)s)

@@ -1559,6 +1559,115 @@ def test_full_iteration_retained_recompute_allocates_in_captured_producer_order(
     adaptor.end_attempt(attempt_id=0)
 
 
+def _retained_recompute_adaptor():
+    engine = FakeEngine()
+    model = TinyNoRecomputeSuppressModel()
+    adaptor = _make_adaptor(engine, "train-run", dims={DimSpec.BATCH: 2})
+    adaptor.attach_model(
+        model,
+        hook_selection="loss-summary",
+        activation_recompute_enabled=True,
+    )
+    return engine, model, adaptor
+
+
+def _retained_recompute_context(direction="fwd", microbatch_id=0):
+    return MegatronTrainingContext(
+        global_batch_id=5,
+        microbatch_id=microbatch_id,
+        valid_counts=(1, 1),
+        attempt_id=0,
+        direction=direction,
+        phase="train",
+    )
+
+
+def _full_iteration_replay():
+    """Forward and recompute of one hook in one full-iteration plan: one key, ids 0 and 1."""
+    engine, model, adaptor = _retained_recompute_adaptor()
+    adaptor.begin_capture_plan(warmup_enabled=True, capture_event_context=True)
+    for direction in ("fwd", "bwd"):
+        adaptor.set_current_event(_retained_recompute_context(direction))
+        model.loss(torch.ones(2, 1))
+    plan = adaptor.finish_capture_plan()
+    adaptor.begin_attempt(phase="train", global_batch_id=5, attempt_id=0)
+    contexts = [
+        entry.event.to_context(global_batch_id=5, valid_counts=(1, 1), attempt_id=0)
+        for entry in plan.entries
+    ]
+    return engine, lambda: adaptor.prepare_full_iteration_replay(plan, contexts)
+
+
+def _two_entry_replay():
+    """One captured graph that runs the hook twice: two entries of one key, ids 0 and 1."""
+    engine, model, adaptor = _retained_recompute_adaptor()
+    adaptor.set_current_event(_retained_recompute_context())
+    adaptor.begin_capture_plan(warmup_enabled=True, capture_direction=HookPhase.FWD)
+    model.loss(torch.ones(2, 1))
+    model.loss(torch.ones(2, 1))
+    plan = adaptor.finish_capture_plan()
+    assert len(plan.entries) == 2
+    adaptor.begin_attempt(phase="train", global_batch_id=5, attempt_id=0)
+    adaptor.set_current_event(_retained_recompute_context(microbatch_id=1))
+    return engine, lambda: adaptor.prepare_replay(plan, plan_direction=HookPhase.FWD)
+
+
+def _refuse_replay(runtime):
+    replay = runtime.prepare_replay
+
+    def refused(*args, **kwargs):
+        replay(*args, **kwargs)
+        raise ValueError("replay refused")
+
+    runtime.prepare_replay = refused
+    return replay
+
+
+@pytest.mark.parametrize("build", [_full_iteration_replay, _two_entry_replay],
+                         ids=["full_iteration", "two_entries"])
+@pytest.mark.parametrize("outcome", ["refused", "oversized", "skipped"])
+def test_retry_of_an_unscheduled_replay_keeps_invocation_ids(build, outcome):
+    engine, replay = build()
+    runtime = engine.record_runtime
+    if outcome == "refused":
+        original = _refuse_replay(runtime)
+        with pytest.raises(ValueError, match="refused"):
+            replay()
+        runtime.prepare_replay = original
+    else:
+        runtime.replay_result = StepReservation[outcome.upper()]
+        assert replay() is runtime.replay_result
+        runtime.replay_result = StepReservation.RESERVED
+    assert [item.invocation_id for item in runtime.replay_calls[-1][1]] == [0, 1]
+
+    assert replay() is StepReservation.RESERVED
+    assert [item.invocation_id for item in runtime.replay_calls[-1][1]] == [0, 1]
+
+
+@pytest.mark.parametrize("path", ["eager", "capture"])
+def test_retry_of_a_skipped_emit_keeps_invocation_ids(monkeypatch, path):
+    engine, model, adaptor = _retained_recompute_adaptor()
+    runtime = engine.record_runtime
+    adaptor.begin_attempt(phase="train", global_batch_id=5, attempt_id=0)
+    adaptor.set_current_event(_retained_recompute_context())
+    if path == "capture":  # A capture without warmup emits each output while it records it.
+        adaptor.begin_capture_plan(warmup_enabled=False, capture_direction=HookPhase.FWD)
+    skipped = []
+    monkeypatch.setattr(
+        runtime, "_emit_prepared_output",
+        lambda entry, metadata, output, *, reservation_bytes:
+            skipped.append(metadata.invocation_id) or StepReservation.SKIPPED,
+    )
+    model.loss(torch.ones(2, 1))
+    assert skipped == [0]
+
+    monkeypatch.undo()
+    for direction in ("fwd", "bwd"):
+        adaptor.set_current_event(_retained_recompute_context(direction))
+        model.loss(torch.ones(2, 1))
+    assert [metadata.invocation_id for _entry, metadata, _output in runtime.emit_calls] == [0, 1]
+
+
 def test_full_iteration_replay_pushes_per_entry_current_contexts():
     engine = FakeEngine()
     model = TinyMultiHookModel()

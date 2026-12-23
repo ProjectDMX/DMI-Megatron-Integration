@@ -891,6 +891,25 @@ def test_previous_scope_waits_until_every_rank_reports_the_skip(storage):
     assert poller.ready(event, frozenset({1})) is not None
 
 
+@pytest.mark.parametrize('join_use_nulls', [0, 1])
+def test_a_rank_that_reports_both_a_skip_and_an_attempt_leaves_the_step_pending(storage, join_use_nulls):
+    storage.client.settings['join_use_nulls'] = join_use_nulls
+    coords = capture_tables(storage)
+    poller = EventPoller(storage, run_id='r', expected_ranks=[0, 1])
+    for rank in (0, 1):
+        payload(storage, coords, rank, 0, batch=3)
+        _metadata_row(storage, phase='train', batch=3, training=3, rank=rank)
+        _metadata_row(storage, phase='train', batch=2, training=2, count=0, status=2, rank=rank)
+    event = Event('r', 'iteration_end', 'train', 3, 3)
+    assert poller.ready(event, frozenset({1})) is not None
+    _metadata_row(storage, phase='train', batch=2, training=2, count=0, status=2, rank=0)
+    assert poller.ready(event, frozenset({1})) is not None  # A duplicate delivery of the skip.
+    payload(storage, coords, 0, 0, batch=2)
+    _metadata_row(storage, phase='train', batch=2, training=2, rank=0)  # Rank 0 also ran step 2.
+    assert poller.ready(event, frozenset({1})) is None
+    assert poller.ready(Event('r', 'iteration_end', 'train', 2, 2)) is None
+
+
 def test_phase_count_excludes_an_initial_weight_snapshot(storage):
     coords = capture_tables(storage)
     poller = EventPoller(storage, run_id='r', expected_ranks=[0])
